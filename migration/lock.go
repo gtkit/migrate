@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
-	"hash/fnv"
 	"time"
 
 	"gorm.io/gorm"
@@ -30,19 +29,10 @@ func newLock(db *gorm.DB, dbType DBType, lockName string, timeout time.Duration)
 	switch dbType {
 	case DBTypeMySQL:
 		return &mysqlLock{db: db, lockName: lockName, timeout: timeout}
-	case DBTypePostgres:
-		return &postgresLock{db: db, lockKey: hashLockName(lockName), timeout: timeout}
 	default:
-		// SQLite 等不支持 advisory lock 的数据库，使用空锁（单进程场景可接受）
+		// SQLite 使用空锁（单进程场景可接受）
 		return &noopLock{}
 	}
-}
-
-// hashLockName 将字符串 lock name 转为 int64，用于 PostgreSQL advisory lock.
-func hashLockName(name string) int64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(name))
-	return int64(h.Sum64() & 0x7FFFFFFFFFFFFFFF) // 保证正数
 }
 
 // mysqlLock 使用 MySQL GET_LOCK 实现的迁移锁.
@@ -81,45 +71,6 @@ func (l *mysqlLock) Acquire(ctx context.Context) (func(), error) {
 	}, nil
 }
 
-// postgresLock 用独立事务持有 PostgreSQL advisory lock，事务结束时释放.
-type postgresLock struct {
-	db      *gorm.DB
-	lockKey int64
-	timeout time.Duration
-}
-
-func (l *postgresLock) Acquire(ctx context.Context) (func(), error) {
-	wait, cancel := context.WithTimeout(ctx, l.timeout)
-	defer cancel()
-	conn, err := reserveMigrationConn(wait, l.db)
-	if err != nil {
-		return nil, err
-	}
-	// 锁的生命周期由 release 控制，即使业务被取消也保持互斥直到退出。
-	if _, err := conn.ExecContext(wait, "BEGIN"); err != nil {
-		discardMigrationConn(conn)
-		return nil, fmt.Errorf("begin postgres lock transaction: %w", err)
-	}
-	release := func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), defaultLockTimeout)
-		defer cancel()
-		if _, err := conn.ExecContext(cleanup, "ROLLBACK"); err != nil {
-			discardMigrationConn(conn)
-			return
-		}
-		_ = conn.Close()
-	}
-	if _, err := conn.ExecContext(wait, fmt.Sprintf("SET LOCAL statement_timeout = %d", max(int64(1), l.timeout.Milliseconds()))); err != nil {
-		release()
-		return nil, fmt.Errorf("set postgres lock timeout: %w", err)
-	}
-	if _, err := conn.ExecContext(wait, "SELECT pg_advisory_xact_lock($1)", l.lockKey); err != nil {
-		release()
-		return nil, fmt.Errorf("acquire postgres migration lock: %w", err)
-	}
-	return release, nil
-}
-
 func reserveMigrationConn(ctx context.Context, db *gorm.DB) (*sql.Conn, error) {
 	pool, err := db.DB()
 	if err != nil {
@@ -137,7 +88,7 @@ func discardMigrationConn(conn *sql.Conn) {
 	_ = conn.Close()
 }
 
-// noopLock 空锁实现，用于不支持 advisory lock 的数据库.
+// noopLock 空锁实现，用于 SQLite.
 type noopLock struct{}
 
 func (l *noopLock) Acquire(_ context.Context) (func(), error) {

@@ -51,7 +51,7 @@ func WithLogger(l Logger) MigratorOption {
 
 // WithLockName 设置迁移锁名称，覆盖默认派生规则.
 // 默认：MySQL 按 "migrate:<数据库名>:<账本表名>" 派生（超 64 字符截断并追加哈希），
-// 同一实例上不同库、不同账本表天然互不阻塞；PostgreSQL 默认 "migrate_lock"（advisory lock 按库隔离）.
+// 同一实例上不同库、不同账本表天然互不阻塞.
 // 多项目共库时按 DDL 资源边界选择：项目间无共享表/外键时用独立锁名避免互相阻塞；
 // 存在共享 DDL 资源时相关项目应配相同锁名，用同一把锁串行化迁移.
 // MySQL 上显式锁名不得超过 64 字符（GET_LOCK 硬限制），超长时所有执行入口 fail-closed 报错.
@@ -64,7 +64,7 @@ func WithLockName(name string) MigratorOption {
 }
 
 // WithLockTimeout 设置获取迁移锁的最长等待时间.
-// MySQL 通过 GET_LOCK 的超时参数实现；PostgreSQL 通过 statement_timeout 实现.
+// MySQL 通过 GET_LOCK 的超时参数实现.
 // 超时后返回错误而非无限阻塞，避免某个实例的长迁移导致其他实例永久挂起.
 func WithLockTimeout(d time.Duration) MigratorOption {
 	return func(m *Migrator) {
@@ -118,10 +118,7 @@ func WithAllowUnknownApplied() MigratorOption {
 // migrationsTablePattern 迁移记录表名白名单：普通标识符，不支持 schema.table.
 var migrationsTablePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// maxMigrationsTableLen 迁移记录表名长度上限.
-// MySQL 表名上限 64 字符；PostgreSQL 标识符默认上限 63 字节且超长会被静默截断
-// ——截断在共库下可能撞名、写错账本，比报错更危险.取跨方言交集 63；
-// 白名单仅放行 ASCII，字节数即字符数.
+// maxMigrationsTableLen 是迁移账本表名的长度上限，沿用已有配置约束.
 const maxMigrationsTableLen = 63
 
 // ValidateMigrationsTable 校验迁移记录表名是否合法.
@@ -137,17 +134,14 @@ func ValidateMigrationsTable(name string) error {
 	}
 	if len(name) > maxMigrationsTableLen {
 		return fmt.Errorf(
-			"invalid migrations table name %q: %d chars exceeds the cross-dialect limit of %d (MySQL allows 64, PostgreSQL silently truncates identifiers to 63 bytes)",
+			"invalid migrations table name %q: %d chars exceeds the limit of %d",
 			name, len(name), maxMigrationsTableLen,
 		)
 	}
 	return nil
 }
 
-const (
-	defaultLockName  = "migrate_lock"
-	defaultTableName = "migrations"
-)
+const defaultTableName = "migrations"
 
 // NewMigrator 创建 Migrator 实例.
 // 自动检测数据库类型，默认使用全局注册表和 stdout 日志.
@@ -172,6 +166,9 @@ func NewMigrator(folder string, db *gorm.DB, opts ...MigratorOption) *Migrator {
 	// 选项无法返回错误：非法表名记入 configErr，由 Setup/Fresh 等入口 fail-closed 返回，
 	// 绝不静默回退默认表名（多项目共库下写错账本比报错危险得多）.
 	m.configErr = ValidateMigrationsTable(m.tableName)
+	if m.configErr == nil && db != nil && dbType != DBTypeMySQL && dbType != DBTypeSQLite {
+		m.configErr = fmt.Errorf("unsupported database type: %q", dbType)
+	}
 	if m.configErr == nil && dbType == DBTypeMySQL && len(m.lockName) > mysqlLockNameMax {
 		m.configErr = fmt.Errorf("invalid lock name %q: %d chars exceeds the MySQL GET_LOCK limit of %d", m.lockName, len(m.lockName), mysqlLockNameMax)
 	}
@@ -372,7 +369,7 @@ func (m *Migrator) Refresh(ctx context.Context) error {
 // ⚠️ 危险操作：会丢失所有数据.默认禁用：必须经 WithAllowFresh 显式授权，
 // 且仅当本项目独占该数据库时才应授权（fresh 会删除库内全部用户表，
 // 包括其他项目的业务表与迁移账本）.
-// 清理范围含表与视图；PostgreSQL 仅清理 public schema，其他 schema 的对象不受影响.
+// 清理范围含表与视图.
 func (m *Migrator) Fresh(ctx context.Context) error {
 	// Fresh 不经 Setup 且先删表，配置错误必须在此独立拦截.
 	if m.configErr != nil {
@@ -624,7 +621,7 @@ func (m *Migrator) acquireExecution(ctx context.Context) (*Migrator, func(), err
 
 // ensureConcurrentConns 确保连接池允许并发连接.
 // 持锁命令需要一条连接持有迁移锁、另一条执行实际操作；
-// MySQL、PostgreSQL 的锁绑定在专属连接上，连接池上限为 1 时会一直死等到超时，此处提前快速拒绝.
+// MySQL 的锁绑定在专属连接上，连接池上限为 1 时会一直死等到超时，此处提前快速拒绝.
 // SQLite 使用 noopLock（不占用连接），无此约束.
 func (m *Migrator) ensureConcurrentConns() error {
 	if m.db == nil {
@@ -689,7 +686,7 @@ func (m *Migrator) upWithoutLock(ctx context.Context) error {
 
 // runUpMigration 执行单个迁移.
 // 迁移逻辑与迁移记录写入在同一事务中提交：对支持事务型 DDL 的数据库
-// （PostgreSQL、SQLite）能保证原子性，中途失败整体回滚，不会留下
+// （SQLite）能保证原子性，中途失败整体回滚，不会留下
 // "已执行但无记录" 的中间状态；MySQL 的 DDL 会隐式提交、无法回滚，
 // 此为 MySQL 固有限制，此时事务仅保护记录写入.
 func (m *Migrator) runUpMigration(ctx context.Context, mfile MigrationFile, batch int) (retErr error) {
@@ -759,7 +756,7 @@ func (m *Migrator) rollbackMigrations(ctx context.Context, migrations []Migratio
 }
 
 // runDownMigration 在同一事务中执行 Down 逻辑并删除迁移记录，带 panic 保护.
-// 与 runUpMigration 相同：PostgreSQL、SQLite 可保证原子回滚；MySQL 的 DDL 无法回滚.
+// 与 runUpMigration 相同：SQLite 可保证原子回滚；MySQL 的 DDL 无法回滚.
 func (m *Migrator) runDownMigration(ctx context.Context, mfile MigrationFile, record Migration) (retErr error) {
 	defer func() {
 		if r := recover(); r != nil {

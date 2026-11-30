@@ -110,8 +110,8 @@ func NewMigrator(folder string, db *gorm.DB, opts ...MigratorOption) *Migrator {
 // Setup 创建配置的迁移记录表（如不存在）.
 // 并发安全：如果多个进程同时调用，重复创建会被忽略.
 func (m *Migrator) Setup(ctx context.Context) error {
-	if m.configErr != nil {
-		return m.configErr
+	if err := m.validateConfig(); err != nil {
+		return err
 	}
 	table := m.migrationsTable()
 	migrator := m.records(ctx).Migrator()
@@ -354,8 +354,8 @@ func (m *Migrator) Refresh(ctx context.Context) error {
 // Fresh 删除所有表并重新执行所有迁移.
 // ⚠️ 危险操作：会丢失所有数据.
 func (m *Migrator) Fresh(ctx context.Context) error {
-	if m.configErr != nil {
-		return m.configErr
+	if err := m.validateConfig(); err != nil {
+		return err
 	}
 	release, err := m.acquireLock(ctx)
 	if err != nil {
@@ -453,8 +453,19 @@ func (m *Migrator) Pending(ctx context.Context) ([]string, error) {
 
 // --- 内部方法 ---
 
+func (m *Migrator) validateConfig() error {
+	if m.configErr != nil {
+		return m.configErr
+	}
+	dbType := DetectDBType(m.DB)
+	if dbType != DBTypeMySQL && dbType != DBTypeSQLite {
+		return fmt.Errorf("unsupported database type: %q", dbType)
+	}
+	return nil
+}
+
 func (m *Migrator) acquireLock(ctx context.Context) (func(), error) {
-	if m.dbType == DBTypeMySQL || m.dbType == DBTypePostgres {
+	if m.dbType == DBTypeMySQL {
 		pool, err := m.DB.DB()
 		if err != nil {
 			return nil, fmt.Errorf("get migration connection pool: %w", err)
@@ -496,7 +507,7 @@ func (m *Migrator) replayWithoutLock(ctx context.Context, migrateFiles []Migrati
 
 // runUpMigration 执行单个迁移.
 // 迁移逻辑与迁移记录写入在同一事务中提交：对支持事务型 DDL 的数据库
-// （PostgreSQL、SQLite）能保证原子性，中途失败整体回滚，不会留下
+// （SQLite）能保证原子性，中途失败整体回滚，不会留下
 // "已执行但无记录" 的中间状态；MySQL 的 DDL 会隐式提交、无法回滚，
 // 此为 MySQL 固有限制，此时事务仅保护记录写入.
 func (m *Migrator) runUpMigration(ctx context.Context, mfile MigrationFile, batch int) (retErr error) {
@@ -567,7 +578,7 @@ func (m *Migrator) rollbackMigrations(ctx context.Context, migrations []Migratio
 }
 
 // runDownMigration 在同一事务中执行 Down 逻辑并删除迁移记录，带 panic 保护.
-// 与 runUpMigration 相同：PostgreSQL、SQLite 可保证原子回滚；MySQL 的 DDL 无法回滚.
+// 与 runUpMigration 相同：SQLite 可保证原子回滚；MySQL 的 DDL 无法回滚.
 func (m *Migrator) runDownMigration(ctx context.Context, mfile MigrationFile, record Migration) (retErr error) {
 	defer func() {
 		if r := recover(); r != nil {

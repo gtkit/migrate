@@ -129,10 +129,97 @@ func TestCanonicalMySQLDDL(t *testing.T) {
 	}
 }
 
+func TestDeleteMySQLTablesListsCleanupTargetsOnce(t *testing.T) {
+	t.Parallel()
+	for _, malformed := range []bool{false, true} {
+		name := "views before tables"
+		if malformed {
+			name = "scan failure prevents cleanup"
+		}
+		t.Run(name, func(t *testing.T) {
+			var statements []string
+			var listQueries int
+			connector := &mysqlDDLTestConnector{
+				query: func(query string, args []driver.NamedValue) (driver.Rows, error) {
+					switch {
+					case query == "SELECT DATABASE()", strings.Contains(query, "Information_schema.SCHEMATA"):
+						return &mysqlDDLTestRow{columns: []string{"schema"}, values: []driver.Value{"fixture"}}, nil
+					case strings.Contains(query, "FROM information_schema.tables"):
+						listQueries++
+						if len(args) != 1 || args[0].Value != "fixture" {
+							t.Errorf("unexpected schema filter: %v", args)
+						}
+						var viewName driver.Value = "v`iew"
+						if malformed {
+							viewName = nil
+						}
+						return &mysqlCleanupTestRows{rows: [][]driver.Value{
+							{"base", "BASE TABLE"},
+							{viewName, "VIEW"},
+						}}, nil
+					case query == "SELECT @@SESSION.foreign_key_checks":
+						return &mysqlDDLTestRow{columns: []string{"checks"}, values: []driver.Value{true}}, nil
+					default:
+						return nil, errors.New("unexpected query: " + query)
+					}
+				},
+				exec: func(query string) (driver.Result, error) {
+					statements = append(statements, query)
+					return driver.RowsAffected(0), nil
+				},
+			}
+			pool := sql.OpenDB(connector)
+			pool.SetMaxOpenConns(1)
+			t.Cleanup(func() {
+				if err := pool.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			db, err := gorm.Open(mysql.New(mysql.Config{Conn: pool, SkipInitializeWithVersion: true}), &gorm.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			err = DeleteAllTables(db.WithContext(ctx))
+			if listQueries != 1 {
+				t.Errorf("metadata queries = %d, want 1", listQueries)
+			}
+			if malformed {
+				if err == nil || !strings.Contains(err.Error(), "read mysql cleanup object") || len(statements) != 0 {
+					t.Errorf("expected scan error before cleanup, got err=%v statements=%v", err, statements)
+				}
+				return
+			}
+			want := []string{"DROP VIEW IF EXISTS `v``iew`", "SET SESSION foreign_key_checks = 0",
+				"DROP TABLE IF EXISTS `base`", "SET SESSION foreign_key_checks = ?"}
+			if err != nil || !slices.Equal(statements, want) {
+				t.Errorf("cleanup error=%v statements=%v, want %v", err, statements, want)
+			}
+		})
+	}
+}
+
+type mysqlCleanupTestRows struct{ rows [][]driver.Value }
+
+func (*mysqlCleanupTestRows) Columns() []string { return []string{"table_name", "table_type"} }
+func (*mysqlCleanupTestRows) Close() error      { return nil }
+
+func (r *mysqlCleanupTestRows) Next(dest []driver.Value) error {
+	if len(r.rows) == 0 {
+		return io.EOF
+	}
+	copy(dest, r.rows[0])
+	r.rows = r.rows[1:]
+	return nil
+}
+
 type mysqlDDLTestConnector struct {
 	ddl, kind string
 	err       error
 	missing   bool
+	query     func(string, []driver.NamedValue) (driver.Rows, error)
+	exec      func(string) (driver.Result, error)
 }
 
 func (c *mysqlDDLTestConnector) Connect(context.Context) (driver.Conn, error) {
@@ -152,9 +239,12 @@ func (mysqlDDLTestConn) Begin() (driver.Tx, error) {
 	return nil, errors.New("unexpected transaction")
 }
 
-func (c mysqlDDLTestConn) QueryContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c mysqlDDLTestConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.query != nil {
+		return c.query(query, args)
 	}
 	if c.err != nil {
 		return nil, c.err
@@ -175,6 +265,16 @@ func (c mysqlDDLTestConn) QueryContext(ctx context.Context, query string, _ []dr
 	default:
 		return nil, errors.New("unexpected query: " + query)
 	}
+}
+
+func (c mysqlDDLTestConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.exec == nil {
+		return nil, errors.New("unexpected statement: " + query)
+	}
+	return c.exec(query)
 }
 
 type mysqlDDLTestRow struct {

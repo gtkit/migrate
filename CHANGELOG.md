@@ -6,6 +6,47 @@
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-11-30
+
+### Changed
+
+- 最低要求提高到 Go 1.27 和 MySQL 8.0。
+- `fresh` 使用一条查询读取视图和基表，先删视图再删基表。
+- 将迁移和模型命名依赖 `github.com/gtkit/stringx` 更新至 `v1.1.7`。同步更新 SQLite 测试驱动、CLI 参数解析和终端依赖。
+
+### Security
+
+- MySQL 协议驱动更新至 `v1.11.0`，强化认证状态校验，并包含初始握手、连接复用和参数插值的安全修复。启用 `interpolateParams=true` 的连接会拒绝不安全的字符集组合。
+- 将传递依赖 `filippo.io/edwards25519` 和 `github.com/klauspost/compress` 分别更新至 `v1.2.0` 和 `v1.20.5`，包含 GO-2026-4503 和 GO-2026-6865 的修复。
+
+### Removed
+
+- 移除 PostgreSQL 迁移支持、驱动和专用测试。迁移入口会在发送 SQL 前拒绝 PostgreSQL 连接。
+
+### Deprecated
+
+- `migration.DBTypePostgres` 已废弃，仅用于维持源码兼容。
+
+## [1.2.0] - 2026-11-30
+
+### Changed
+
+- 最低要求提高到 Go 1.27 和 MySQL 8.0。
+- 将迁移和模型命名依赖 `github.com/gtkit/stringx` 更新至 `v1.1.7`。同步更新 SQLite 测试驱动、CLI 参数解析和终端依赖。
+
+### Security
+
+- MySQL 协议驱动更新至 `v1.11.0`，强化认证状态校验，并包含初始握手、连接复用和参数插值的安全修复。启用 `interpolateParams=true` 的连接会拒绝不安全的字符集组合。
+- 将传递依赖 `filippo.io/edwards25519` 和 `github.com/klauspost/compress` 分别更新至 `v1.2.0` 和 `v1.20.5`，包含 GO-2026-4503 和 GO-2026-6865 的修复。
+
+### Removed
+
+- 移除 PostgreSQL 迁移支持和专用测试。迁移入口会在发送 SQL 前拒绝 PostgreSQL 连接。
+
+### Deprecated
+
+- `migration.DBTypePostgres` 已废弃，仅用于维持源码兼容。
+
 ## [2.5.1] - 2026-11-27
 
 ### Security

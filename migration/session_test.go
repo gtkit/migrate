@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -142,26 +141,5 @@ func TestMySQLCleanupRestoresOriginalForeignKeyChecks(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestPostgresTransactionLockReleaseSurvivesBusinessCancellation(t *testing.T) {
-	var statements []string
-	connector := &migrationSessionConnector{exec: func(query string, _ []driver.NamedValue) (driver.Result, error) {
-		statements = append(statements, query)
-		return driver.RowsAffected(0), nil
-	}}
-	lock := &postgresLock{db: openMigrationSessionTest(t, connector), lockKey: 12, timeout: time.Second}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	release, err := lock.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-	release()
-	want := []string{"BEGIN", "SET LOCAL statement_timeout = 1000", "SELECT pg_advisory_xact_lock($1)", "ROLLBACK"}
-	if !slices.Equal(statements, want) || connector.count != 1 {
-		t.Fatalf("unexpected lock transaction lifecycle: %v connections=%d", statements, connector.count)
 	}
 }

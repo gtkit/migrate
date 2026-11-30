@@ -49,13 +49,12 @@ tag: ## Bump version (BUMP=patch|minor) and push tag
 	echo "▶️ go vet"; go vet ./...; \
 	echo "▶️ golangci-lint"; golangci-lint run ./...; \
 	echo "▶️ go mod tidy -diff"; go mod tidy -diff; \
-	unset MIGRATE_TEST_POSTGRES_DSN; \
 	if [ "$(INTEGRATION)" = "off" ]; then \
 		echo "⚠️ INTEGRATION=off：已跳过 MySQL 实库集成测试"; testflags=""; \
 	elif [ -z "$$MIGRATE_TEST_MYSQL_DSN" ]; then \
 		echo "✗ 缺少 MIGRATE_TEST_MYSQL_DSN（MySQL 实库测试是发版门禁；或显式 INTEGRATION=off 跳过）"; exit 1; \
 	else \
-		export MIGRATE_TEST_REQUIRE_DATABASES=1; testflags="-tags=integration -skip=^TestMigratorPostgres"; \
+		export MIGRATE_TEST_REQUIRE_DATABASES=1; testflags="-tags=integration"; \
 	fi; \
 	migration_cover_report=$$(mktemp "$${TMPDIR:-/tmp}/migrate-v2-cover.XXXXXX"); \
 	trap 'rm -f "$$migration_cover_report"' 0; \

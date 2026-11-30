@@ -2,6 +2,8 @@
 
 基于 GORM + Cobra 的 Go 数据库迁移工具。官方支持与实库验收范围仅为 MySQL。
 
+传入 PostgreSQL 或其他未支持的 GORM 方言时，迁移操作会在访问数据库前返回错误。SQLite 用于项目内的内存测试和示例。
+
 > **⚠️ 维护状态**：本目录是 v1 线（`github.com/gtkit/migrate`），已进入维护模式，仅接收关键修复，新功能与安全加固只在 v2 线发布。新项目请使用 [v2](./v2/README.md)：
 >
 > ```bash
@@ -21,6 +23,8 @@
 - 所有操作返回 `error`，不在库内调用 `os.Exit`
 
 ## 安装
+
+当前版本需要 Go 1.27 或更新版本。MySQL 服务端最低版本为 8.0，对应底层驱动 `github.com/go-sql-driver/mysql v1.11.0` 的支持范围。
 
 ```bash
 go get github.com/gtkit/migrate@latest

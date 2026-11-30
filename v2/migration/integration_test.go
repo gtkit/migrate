@@ -17,7 +17,6 @@ import (
 
 	makecmd "github.com/gtkit/migrate/v2/make"
 	"gorm.io/driver/mysql"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
@@ -34,41 +33,7 @@ func skipIntegration(t *testing.T, format string, args ...any) {
 // SQLite 无法覆盖，由本文件的 TestMigratorMySQLForeignKeyChecksRestored 与
 // TestMigratorMySQLLockContention 在真实 MySQL 上验证（需设置 MIGRATE_TEST_MYSQL_DSN）。
 func TestMigratorMySQLIntegration(t *testing.T) {
-	runMigratorIntegrationTest(t, "mysql", os.Getenv("MIGRATE_TEST_MYSQL_DSN"), func(dsn string) (*gorm.DB, error) {
-		return gorm.Open(mysql.Open(dsn), &gorm.Config{})
-	})
-}
-
-func TestMigratorPostgresIntegration(t *testing.T) {
-	runMigratorIntegrationTest(t, "postgres", os.Getenv("MIGRATE_TEST_POSTGRES_DSN"), func(dsn string) (*gorm.DB, error) {
-		return gorm.Open(postgres.Open(dsn), &gorm.Config{})
-	})
-}
-
-func runMigratorIntegrationTest(t *testing.T, name, dsn string, open func(string) (*gorm.DB, error)) {
-	t.Helper()
-	if strings.TrimSpace(dsn) == "" {
-		skipIntegration(t, "%s integration test skipped: DSN env var is not set", name)
-	}
-
-	db, err := open(dsn)
-	if err != nil {
-		t.Fatalf("open %s database: %v", name, err)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatalf("get %s connection pool: %v", name, err)
-	}
-	t.Cleanup(func() {
-		if err := sqlDB.Close(); err != nil {
-			t.Errorf("close %s connection pool: %v", name, err)
-		}
-	})
-
-	databaseName := strings.ToLower(CurrentDatabase(db))
-	if !strings.Contains(databaseName, "test") && os.Getenv("MIGRATE_TEST_ALLOW_ANY_DB") != "1" {
-		skipIntegration(t, "%s integration test skipped: database %q does not look like a test database", name, databaseName)
-	}
+	db := openMySQLTestDB(t)
 
 	if err := DeleteAllTables(db); err != nil {
 		t.Fatalf("delete all tables: %v", err)
@@ -100,7 +65,7 @@ func runMigratorIntegrationTest(t *testing.T, name, dsn string, open func(string
 
 	m := NewMigrator(dir, db,
 		WithRegistry(registry),
-		WithLockName(fmt.Sprintf("migrate_integration_%s_%d", name, time.Now().UnixNano())),
+		WithLockName(fmt.Sprintf("migrate_integration_mysql_%d", time.Now().UnixNano())),
 	)
 
 	report, err := m.Lint(t.Context(), LintOptions{})
@@ -547,51 +512,6 @@ func (integrationUserV2) TableName() string {
 	return "integration_users"
 }
 
-// TestMigratorPostgresLockTimeoutDoesNotPoisonPool 验证等锁超时失败后，
-// 归还连接池的连接不残留 statement_timeout（否则复用该连接的业务查询会被莫名取消）.
-func TestMigratorPostgresLockTimeoutDoesNotPoisonPool(t *testing.T) {
-	dsn := strings.TrimSpace(os.Getenv("MIGRATE_TEST_POSTGRES_DSN"))
-	if dsn == "" {
-		skipIntegration(t, "postgres integration test skipped: MIGRATE_TEST_POSTGRES_DSN is not set")
-	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open postgres: %v", err)
-	}
-	if name := strings.ToLower(CurrentDatabase(db)); !strings.Contains(name, "test") && os.Getenv("MIGRATE_TEST_ALLOW_ANY_DB") != "1" {
-		skipIntegration(t, "postgres integration test skipped: database %q does not look like a test database", name)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatalf("get sql db: %v", err)
-	}
-	sqlDB.SetMaxOpenConns(2)
-	sqlDB.SetMaxIdleConns(2)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-
-	key := hashLockName("poison_pool_test")
-	holder := &postgresLock{db: db, lockKey: key, timeout: 5 * time.Second}
-	release, err := holder.Acquire(context.Background())
-	if err != nil {
-		t.Fatalf("holder acquire: %v", err)
-	}
-
-	// waiter 以 1 秒超时等同一把锁，必然失败（statement_timeout=1000ms 生效在其专属连接上）.
-	waiter := &postgresLock{db: db, lockKey: key, timeout: time.Second}
-	if _, err := waiter.Acquire(context.Background()); err == nil {
-		release()
-		t.Fatalf("waiter should time out while holder keeps the lock")
-	}
-	release()
-
-	// 连续两次覆盖池内两条连接：若失败路径残留 statement_timeout=1s，pg_sleep(1.5) 会被取消.
-	for i := range 2 {
-		if err := db.Exec("SELECT pg_sleep(1.5)").Error; err != nil {
-			t.Fatalf("pooled connection %d appears poisoned by leftover statement_timeout: %v", i, err)
-		}
-	}
-}
-
 // TestMigratorMySQLFreshDropsViews 在真实 MySQL 上验证库中存在视图时 fresh 清理成功：
 // 视图必须用 DROP VIEW 删除，混入 DROP TABLE 会直接报错.
 func TestMigratorMySQLFreshDropsViews(t *testing.T) {
@@ -618,119 +538,6 @@ func TestMigratorMySQLFreshDropsViews(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("expected all tables and views dropped, got %d remaining", remaining)
-	}
-}
-
-// TestMigratorPostgresFreshScopedToPublic 在真实 PostgreSQL 上验证 fresh 只清 public：
-// public 的表与视图被删除，其他 schema 的同名表不受影响（DROP 显式限定 schema，不依赖 search_path）.
-func TestMigratorPostgresFreshScopedToPublic(t *testing.T) {
-	dsn := strings.TrimSpace(os.Getenv("MIGRATE_TEST_POSTGRES_DSN"))
-	if dsn == "" {
-		skipIntegration(t, "postgres integration test skipped: MIGRATE_TEST_POSTGRES_DSN is not set")
-	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open postgres: %v", err)
-	}
-	if name := strings.ToLower(CurrentDatabase(db)); !strings.Contains(name, "test") && os.Getenv("MIGRATE_TEST_ALLOW_ANY_DB") != "1" {
-		skipIntegration(t, "postgres integration test skipped: database %q does not look like a test database", name)
-	}
-	t.Cleanup(func() {
-		_ = db.Exec("DROP SCHEMA IF EXISTS mig_other CASCADE").Error
-		if sqlDB, err := db.DB(); err == nil {
-			_ = sqlDB.Close()
-		}
-	})
-
-	if err := DeleteAllTables(db); err != nil {
-		t.Fatalf("initial cleanup: %v", err)
-	}
-	if err := db.Exec("DROP SCHEMA IF EXISTS mig_other CASCADE").Error; err != nil {
-		t.Fatalf("drop other schema: %v", err)
-	}
-	if err := db.Exec("CREATE SCHEMA mig_other").Error; err != nil {
-		t.Fatalf("create other schema: %v", err)
-	}
-	if err := db.Exec("CREATE TABLE pv_base (id INT PRIMARY KEY)").Error; err != nil {
-		t.Fatalf("create public table: %v", err)
-	}
-	if err := db.Exec("CREATE VIEW pv_view AS SELECT id FROM pv_base").Error; err != nil {
-		t.Fatalf("create public view: %v", err)
-	}
-	if err := db.Exec("CREATE TABLE mig_other.pv_base (id INT PRIMARY KEY)").Error; err != nil {
-		t.Fatalf("create other-schema table: %v", err)
-	}
-
-	exec := func(t *testing.T, sql string) {
-		t.Helper()
-		if err := db.Exec(sql).Error; err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, dependency := range []struct {
-		name, setup, verify, remove string
-	}{
-		{
-			"view", "CREATE VIEW mig_other.dependent_view AS SELECT id FROM public.pv_view",
-			"SELECT to_regclass('mig_other.dependent_view') IS NOT NULL", "DROP VIEW mig_other.dependent_view",
-		},
-		{
-			"foreign key", "ALTER TABLE mig_other.pv_base ADD CONSTRAINT pv_external_fk FOREIGN KEY (id) REFERENCES public.pv_base(id)",
-			"SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pv_external_fk' AND conrelid = 'mig_other.pv_base'::regclass)",
-			"ALTER TABLE mig_other.pv_base DROP CONSTRAINT pv_external_fk",
-		},
-		{
-			"partition", "CREATE TABLE mig_other.pv_partition PARTITION OF public.pv_parent FOR VALUES FROM (0) TO (10)",
-			"SELECT to_regclass('mig_other.pv_partition') IS NOT NULL", "DROP TABLE mig_other.pv_partition",
-		},
-		{
-			"external partition parent", "CREATE TABLE public.pv_child PARTITION OF mig_other.pv_parent FOR VALUES FROM (0) TO (10)",
-			"SELECT to_regclass('public.pv_child') IS NOT NULL AND to_regclass('mig_other.pv_parent') IS NOT NULL", "DROP TABLE public.pv_child",
-		},
-	} {
-		t.Run(dependency.name, func(t *testing.T) {
-			switch dependency.name {
-			case "partition":
-				exec(t, "CREATE TABLE public.pv_parent (id INT) PARTITION BY RANGE (id)")
-			case "external partition parent":
-				exec(t, "CREATE TABLE mig_other.pv_parent (id INT) PARTITION BY RANGE (id)")
-			}
-			exec(t, dependency.setup)
-			t.Cleanup(func() {
-				if err := db.Exec(dependency.remove).Error; err != nil {
-					t.Error(err)
-				}
-			})
-			if err := DeleteAllTables(db); err == nil {
-				t.Fatal("cleanup unexpectedly accepted an external dependency")
-			}
-			var exists bool
-			if err := db.Raw(dependency.verify).Scan(&exists).Error; err != nil || !exists {
-				t.Fatalf("external dependency must survive: exists=%t err=%v", exists, err)
-			}
-			if err := db.Raw("SELECT to_regclass('public.pv_view') IS NOT NULL AND to_regclass('public.pv_base') IS NOT NULL").
-				Scan(&exists).Error; err != nil || !exists {
-				t.Fatalf("public cleanup must roll back: exists=%t err=%v", exists, err)
-			}
-		})
-	}
-	exec(t, "CREATE TABLE public.pv_ref (id INT PRIMARY KEY REFERENCES public.pv_base(id))")
-	exec(t, "ALTER TABLE public.pv_base ADD FOREIGN KEY (id) REFERENCES public.pv_ref(id)")
-
-	if err := DeleteAllTables(db); err != nil {
-		t.Fatalf("delete all tables: %v", err)
-	}
-
-	var n int64
-	if err := db.Raw("SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public'").Scan(&n).Error; err != nil || n != 0 {
-		t.Fatalf("public tables should be gone, count=%d err=%v", n, err)
-	}
-	if err := db.Raw("SELECT COUNT(*) FROM pg_views WHERE schemaname = 'public'").Scan(&n).Error; err != nil || n != 0 {
-		t.Fatalf("public views should be gone, count=%d err=%v", n, err)
-	}
-	if err := db.Raw("SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'mig_other' AND tablename = 'pv_base'").
-		Scan(&n).Error; err != nil || n != 1 {
-		t.Fatalf("same-named table in another schema must survive, count=%d err=%v", n, err)
 	}
 }
 

@@ -2,20 +2,23 @@ package migration
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"gorm.io/driver/mysql"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
 // fakeDialector 仅覆盖 Name，用于测试 DetectDBType 的未知方言透传分支.
-type fakeDialector struct{ gorm.Dialector }
+type fakeDialector struct {
+	gorm.Dialector
+	name string
+}
 
-func (fakeDialector) Name() string { return "oracle" }
+func (d fakeDialector) Name() string { return d.name }
 
-// TestDetectDBTypeVariants 验证方言检测：nil/零值保护、MySQL/PostgreSQL 识别、未知方言透传.
+// TestDetectDBTypeVariants 验证方言检测：nil/零值保护、MySQL 识别、未知方言透传.
 func TestDetectDBTypeVariants(t *testing.T) {
 	if got := DetectDBType(nil); got != DBType("") {
 		t.Fatalf("nil db should yield empty DBType, got %q", got)
@@ -26,8 +29,7 @@ func TestDetectDBTypeVariants(t *testing.T) {
 	}
 	cases := map[DBType]gorm.Dialector{
 		DBTypeMySQL:      mysql.Dialector{},
-		DBTypePostgres:   postgres.Dialector{},
-		DBType("oracle"): fakeDialector{},
+		DBType("oracle"): fakeDialector{name: "oracle"},
 	}
 	for want, d := range cases {
 		db := &gorm.DB{Config: &gorm.Config{Dialector: d}}
@@ -37,13 +39,31 @@ func TestDetectDBTypeVariants(t *testing.T) {
 	}
 }
 
+func TestMigratorRejectsUnsupportedDialect(t *testing.T) {
+	t.Parallel()
+	db := &gorm.DB{Config: &gorm.Config{Dialector: fakeDialector{name: "postgres"}}}
+	m := NewMigrator(t.TempDir(), db, WithAllowFresh())
+	ctx := t.Context()
+	_, statusErr := m.Status(ctx)
+	_, lintErr := m.Lint(ctx, LintOptions{})
+	for name, err := range map[string]error{
+		"setup":  m.Setup(ctx),
+		"up":     m.Up(ctx),
+		"status": statusErr,
+		"lint":   lintErr,
+		"fresh":  m.Fresh(ctx),
+		"delete": DeleteAllTables(db),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "unsupported database type") {
+			t.Errorf("%s: expected unsupported database type error, got %v", name, err)
+		}
+	}
+}
+
 // TestNewLockSelectsImplementation 验证按方言选择锁实现与超时回退.
 func TestNewLockSelectsImplementation(t *testing.T) {
 	if _, ok := newLock(nil, DBTypeMySQL, "lk", "migrations", time.Second).(*mysqlLock); !ok {
 		t.Fatalf("mysql should use mysqlLock")
-	}
-	if _, ok := newLock(nil, DBTypePostgres, "lk", "migrations", time.Second).(*postgresLock); !ok {
-		t.Fatalf("postgres should use postgresLock")
 	}
 	if _, ok := newLock(nil, DBTypeSQLite, "lk", "migrations", time.Second).(*noopLock); !ok {
 		t.Fatalf("sqlite should use noopLock")
@@ -52,10 +72,6 @@ func TestNewLockSelectsImplementation(t *testing.T) {
 	ml, ok := newLock(nil, DBTypeMySQL, "lk", "migrations", 0).(*mysqlLock)
 	if !ok || ml.timeout != defaultLockTimeout {
 		t.Fatalf("non-positive timeout should fall back to default, got %+v", ml)
-	}
-
-	if hashLockName("some_lock") < 0 {
-		t.Fatalf("postgres lock key must be non-negative")
 	}
 }
 

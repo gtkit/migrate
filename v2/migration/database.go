@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -12,10 +13,14 @@ import (
 type DBType string
 
 const (
-	DBTypeMySQL    DBType = "mysql"
-	DBTypePostgres DBType = "postgres"
-	DBTypeSQLite   DBType = "sqlite"
+	DBTypeMySQL  DBType = "mysql"
+	DBTypeSQLite DBType = "sqlite"
 )
+
+// DBTypePostgres 标识历史版本的 PostgreSQL 方言。
+//
+// Deprecated: 迁移操作已移除 PostgreSQL 支持。
+const DBTypePostgres DBType = "postgres"
 
 // DetectDBType 从 GORM Dialector 自动检测数据库类型.
 // db 为 nil 或未初始化（零值 gorm.DB）时返回空类型，不 panic.
@@ -29,8 +34,6 @@ func DetectDBType(db *gorm.DB) DBType {
 	switch name {
 	case "mysql":
 		return DBTypeMySQL
-	case "postgres":
-		return DBTypePostgres
 	case "sqlite":
 		return DBTypeSQLite
 	default:
@@ -49,7 +52,6 @@ func CurrentDatabase(db *gorm.DB) string {
 }
 
 // DeleteAllTables 删除当前库默认 schema 内的全部用户表与视图.
-// PostgreSQL 仅清理 public schema，其他 schema 的对象不受影响.
 //
 // ⚠️ 低层清库工具：不经 WithAllowFresh 授权、不加迁移锁、没有 --force 保护，
 // 调用即删、数据不可恢复.仅限在自己完全掌控的测试库上使用（如集成测试清场）；
@@ -59,8 +61,6 @@ func DeleteAllTables(db *gorm.DB) error {
 	switch dbType {
 	case DBTypeMySQL:
 		return deleteMySQLTables(db)
-	case DBTypePostgres:
-		return deletePostgresTables(db)
 	case DBTypeSQLite:
 		return deleteSQLiteTables(db)
 	default:
@@ -74,20 +74,9 @@ func quoteMySQLIdent(name string) string {
 }
 
 func deleteMySQLTables(db *gorm.DB) error {
-	dbname := CurrentDatabase(db)
-
-	// 视图与基表分开处理：DROP TABLE 对 VIEW 直接报错，必须用 DROP VIEW.
-	var views []string
-	if err := db.Table("information_schema.tables").
-		Where("table_schema = ? AND table_type = ?", dbname, "VIEW").
-		Pluck("table_name", &views).Error; err != nil {
-		return fmt.Errorf("list mysql views: %w", err)
-	}
-	var tables []string
-	if err := db.Table("information_schema.tables").
-		Where("table_schema = ? AND table_type = ?", dbname, "BASE TABLE").
-		Pluck("table_name", &tables).Error; err != nil {
-		return fmt.Errorf("list mysql tables: %w", err)
+	views, tables, err := listMySQLCleanupObjects(db, CurrentDatabase(db))
+	if err != nil {
+		return err
 	}
 
 	// 视图不受外键约束，先删；残留视图会使重放中的 CREATE VIEW 冲突.
@@ -151,65 +140,33 @@ func deleteMySQLTables(db *gorm.DB) error {
 	return dropErr
 }
 
-// quotePostgresIdent 双引号转义 PostgreSQL 标识符.
-func quotePostgresIdent(name string) string {
-	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
-}
-
-func deletePostgresTables(db *gorm.DB) error {
-	return db.Transaction(func(tx *gorm.DB) error {
-		var views, tables []string
-		if err := tx.Raw(`SELECT viewname FROM pg_catalog.pg_views WHERE schemaname = 'public' ORDER BY viewname`).
-			Scan(&views).Error; err != nil {
-			return fmt.Errorf("list postgres views: %w", err)
+func listMySQLCleanupObjects(db *gorm.DB, schema string) (views, tables []string, err error) {
+	rows, err := db.Raw(`
+		SELECT table_name, table_type
+		FROM information_schema.tables
+		WHERE table_schema = ? AND table_type IN ('VIEW', 'BASE TABLE')
+	`, schema).Rows()
+	if err != nil {
+		return nil, nil, fmt.Errorf("list mysql cleanup objects: %w", err)
+	}
+	for rows.Next() {
+		var name, kind string
+		if err := rows.Scan(&name, &kind); err != nil {
+			return nil, nil, errors.Join(fmt.Errorf("read mysql cleanup object: %w", err), rows.Close())
 		}
-		if err := tx.Raw(`SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename`).
-			Scan(&tables).Error; err != nil {
-			return fmt.Errorf("list postgres tables: %w", err)
+		switch kind {
+		case "VIEW":
+			views = append(views, name)
+		case "BASE TABLE":
+			tables = append(tables, name)
+		default:
+			return nil, nil, errors.Join(fmt.Errorf("unexpected mysql cleanup object type: %q", kind), rows.Close())
 		}
-
-		for i, table := range tables {
-			tables[i] = `"public".` + quotePostgresIdent(table)
-		}
-		if len(tables) != 0 {
-			// 锁定清理目标，阻止并发 attach、detach 或其他 DDL 改变依赖。
-			if err := tx.Exec("LOCK TABLE ONLY " + strings.Join(tables, ", ONLY ") + " IN ACCESS EXCLUSIVE MODE").Error; err != nil {
-				return fmt.Errorf("lock postgres cleanup targets: %w", err)
-			}
-			var outsidePublic bool
-			if err := tx.Raw(`
-				SELECT EXISTS (
-					SELECT 1 FROM pg_catalog.pg_inherits i
-					JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent
-					JOIN pg_catalog.pg_namespace parent_schema ON parent_schema.oid = parent.relnamespace
-					JOIN pg_catalog.pg_class child ON child.oid = i.inhrelid
-					JOIN pg_catalog.pg_namespace child_schema ON child_schema.oid = child.relnamespace
-					WHERE (parent_schema.nspname = 'public' AND parent.relkind IN ('r', 'p') AND child_schema.nspname <> 'public')
-					   OR (child_schema.nspname = 'public' AND child.relkind IN ('r', 'p') AND parent_schema.nspname <> 'public')
-				)
-			`).Scan(&outsidePublic).Error; err != nil {
-				return fmt.Errorf("check postgres cleanup dependencies: %w", err)
-			}
-			if outsidePublic {
-				return fmt.Errorf("postgres cleanup refused: inheritance or partition relationship crosses the public schema")
-			}
-		}
-
-		if len(views) != 0 {
-			for i, view := range views {
-				views[i] = `"public".` + quotePostgresIdent(view)
-			}
-			if err := tx.Exec("DROP VIEW " + strings.Join(views, ", ") + " RESTRICT").Error; err != nil {
-				return fmt.Errorf("drop postgres public views: %w", err)
-			}
-		}
-		if len(tables) != 0 {
-			if err := tx.Exec("DROP TABLE " + strings.Join(tables, ", ") + " RESTRICT").Error; err != nil {
-				return fmt.Errorf("drop postgres public tables: %w", err)
-			}
-		}
-		return nil
-	})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("list mysql cleanup objects: %w", err)
+	}
+	return views, tables, nil
 }
 
 func deleteSQLiteTables(db *gorm.DB) error {

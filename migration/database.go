@@ -13,19 +13,24 @@ import (
 type DBType string
 
 const (
-	DBTypeMySQL    DBType = "mysql"
-	DBTypePostgres DBType = "postgres"
-	DBTypeSQLite   DBType = "sqlite"
+	DBTypeMySQL  DBType = "mysql"
+	DBTypeSQLite DBType = "sqlite"
 )
+
+// DBTypePostgres 标识历史版本的 PostgreSQL 方言。
+//
+// Deprecated: 迁移操作已移除 PostgreSQL 支持。
+const DBTypePostgres DBType = "postgres"
 
 // DetectDBType 从 GORM Dialector 自动检测数据库类型.
 func DetectDBType(db *gorm.DB) DBType {
+	if db == nil || db.Config == nil || db.Dialector == nil {
+		return ""
+	}
 	name := db.Name()
 	switch name {
 	case "mysql":
 		return DBTypeMySQL
-	case "postgres":
-		return DBTypePostgres
 	case "sqlite":
 		return DBTypeSQLite
 	default:
@@ -44,8 +49,6 @@ func DeleteAllTables(db *gorm.DB) error {
 	switch dbType {
 	case DBTypeMySQL:
 		return deleteMySQLTables(db)
-	case DBTypePostgres:
-		return deletePostgresTables(db)
 	case DBTypeSQLite:
 		return deleteSQLiteTables(db)
 	default:
@@ -107,30 +110,6 @@ func deleteMySQLTables(db *gorm.DB) error {
 		return errors.Join(dropErr, fmt.Errorf("restore foreign key checks: %w", err))
 	}
 	return dropErr
-}
-
-func deletePostgresTables(db *gorm.DB) error {
-	var tables []string
-	err := db.Raw(`
-		SELECT tablename FROM pg_tables 
-		WHERE schemaname = 'public'
-	`).Scan(&tables).Error
-	if err != nil {
-		return fmt.Errorf("list postgres tables: %w", err)
-	}
-
-	if len(tables) == 0 {
-		return nil
-	}
-
-	// CASCADE 删除所有表及其依赖
-	for _, table := range tables {
-		if err := db.Exec("DROP TABLE IF EXISTS \"" + table + "\" CASCADE").Error; err != nil {
-			return fmt.Errorf("drop table %s: %w", table, err)
-		}
-	}
-
-	return nil
 }
 
 func deleteSQLiteTables(db *gorm.DB) error {

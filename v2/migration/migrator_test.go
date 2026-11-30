@@ -301,7 +301,7 @@ func TestMigratorRollbackTo(t *testing.T) {
 	}
 }
 
-// TestMigrationLoggerAndHelpers 覆盖默认日志、NopLogger、Irreversible 与 hashLockName.
+// TestMigrationLoggerAndHelpers 覆盖默认日志、NopLogger 与 Irreversible.
 func TestMigrationLoggerAndHelpers(t *testing.T) {
 	dl := &defaultLogger{}
 	dl.Info("info")
@@ -318,13 +318,6 @@ func TestMigrationLoggerAndHelpers(t *testing.T) {
 
 	if Irreversible("manual down required") == nil {
 		t.Fatalf("Irreversible should return a non-nil error")
-	}
-	hx := hashLockName("x")
-	if hx != hashLockName("x") {
-		t.Fatalf("hashLockName should be deterministic")
-	}
-	if hx == hashLockName("y") {
-		t.Fatalf("hashLockName should differ for different names")
 	}
 }
 
@@ -715,7 +708,7 @@ func TestValidateMigrationsTable(t *testing.T) {
 		"public.migrations", // schema 限定名不支持
 		"1migrations",
 		"migrations-svc",
-		strings.Repeat("a", 64), // 超过跨方言上限 63：MySQL 报错、PostgreSQL 静默截断
+		strings.Repeat("a", 64), // 超过迁移账本表名上限 63
 	}
 	for _, name := range invalid {
 		if err := ValidateMigrationsTable(name); err == nil {

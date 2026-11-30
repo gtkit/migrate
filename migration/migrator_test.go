@@ -36,6 +36,29 @@ func openExecTestDB(t *testing.T, name string) *gorm.DB {
 	return db
 }
 
+type unsupportedDialector struct{ gorm.Dialector }
+
+func (unsupportedDialector) Name() string { return "postgres" }
+
+func TestMigratorRejectsUnsupportedDialect(t *testing.T) {
+	t.Parallel()
+	db := &gorm.DB{Config: &gorm.Config{Dialector: unsupportedDialector{}}}
+	m := NewMigrator(t.TempDir(), db)
+	ctx := t.Context()
+	_, statusErr := m.Status(ctx)
+	for name, err := range map[string]error{
+		"setup":  m.Setup(ctx),
+		"up":     m.Up(ctx),
+		"status": statusErr,
+		"fresh":  m.Fresh(ctx),
+		"delete": DeleteAllTables(db),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "unsupported database type") {
+			t.Errorf("%s: expected unsupported database type error, got %v", name, err)
+		}
+	}
+}
+
 func writeMigrationFile(t *testing.T, dir, name, content string) {
 	t.Helper()
 	path := filepath.Join(dir, name+".go")

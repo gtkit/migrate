@@ -41,7 +41,7 @@ type Config struct {
 	Timeout time.Duration
 
 	// LockName 迁移锁名称.缺省时 MySQL 按 "migrate:<数据库名>:<账本表名>" 派生
-	// （同实例不同库、不同账本表互不阻塞），PostgreSQL 为 "migrate_lock".
+	// （同实例不同库、不同账本表互不阻塞）.
 	// 多项目共库时按 DDL 资源边界选择：无共享表/外键时各项目用独立锁名；
 	// 存在共享 DDL 资源时相关项目配相同锁名串行化.MySQL 上不得超过 64 字符.
 	LockName string

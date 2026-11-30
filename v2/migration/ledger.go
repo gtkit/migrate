@@ -40,17 +40,9 @@ func (m *Migrator) readLedger(ctx context.Context) ([]Migration, error) {
 }
 
 func missingLedger(dialect DBType, err error) bool {
-	switch dialect {
-	case DBTypeMySQL:
-		dbErr, ok := errors.AsType[*mysql.MySQLError](err)
-		return ok && dbErr.Number == 1146
-	case DBTypePostgres:
-		dbErr, ok := errors.AsType[interface {
-			error
-			SQLState() string
-		}](err)
-		return ok && dbErr.SQLState() == "42P01"
-	default:
+	if dialect != DBTypeMySQL {
 		return false
 	}
+	dbErr, ok := errors.AsType[*mysql.MySQLError](err)
+	return ok && dbErr.Number == 1146
 }
