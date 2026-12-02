@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-02
+
+### Added
+
+- `make migration create_<table>_table` 按物理表名从模型目录读取 GORM 结构体。默认目录为 `internal/models`，可通过 `--model-dir` 或 `WithModelDir` 指定。生成的迁移会保存同包字段类型、嵌入字段及关联模型的快照。
+
+### Changed
+
+- 已有模型时只生成建表迁移，确认缺少模型时才创建 model 和 repository 脚手架。加上 `--from-model` 会要求已有模型，同时兼容原有的 `WithDDLModels` 注册项。`make ddl` 和 `make ddl diff` 继续使用已注册模型。
+- 迁移执行时按实际数据库方言选择锁，MySQL 继续在专属连接上获取和释放会话锁，并保留调用方传入的事务。
+
 ## [2.6.0] - 2026-11-30
 
 ### Changed

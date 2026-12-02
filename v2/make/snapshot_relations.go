@@ -3,9 +3,10 @@ package make
 import (
 	"fmt"
 	"go/ast"
-	"gorm.io/gorm/schema"
 	"reflect"
 	"strconv"
+
+	"gorm.io/gorm/schema"
 )
 
 // relatedStruct 透过指针、切片和类型别名解析关联模型。

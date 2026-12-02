@@ -191,8 +191,10 @@ func TestDeleteMySQLTablesListsCleanupTargetsOnce(t *testing.T) {
 				}
 				return
 			}
-			want := []string{"DROP VIEW IF EXISTS `v``iew`", "SET SESSION foreign_key_checks = 0",
-				"DROP TABLE IF EXISTS `base`", "SET SESSION foreign_key_checks = ?"}
+			want := []string{
+				"DROP VIEW IF EXISTS `v``iew`", "SET SESSION foreign_key_checks = 0",
+				"DROP TABLE IF EXISTS `base`", "SET SESSION foreign_key_checks = ?",
+			}
 			if err != nil || !slices.Equal(statements, want) {
 				t.Errorf("cleanup error=%v statements=%v, want %v", err, statements, want)
 			}

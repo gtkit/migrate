@@ -284,7 +284,8 @@ func (pkg *modelPackage) tableMethod(name string) (*ast.FuncDecl, error) {
 					}
 					p, _ := sourceImportPath(def.file, id.Name)
 					// 这两个常见嵌入类型都有已知的方法集。
-					if !(p == "gorm.io/gorm" && sel.Sel.Name == "Model" || p == "time" && sel.Sel.Name == "Time") {
+					qualified := p + "." + sel.Sel.Name
+					if qualified != "gorm.io/gorm.Model" && qualified != "time.Time" {
 						external = id.Name + "." + sel.Sel.Name
 					}
 				}
