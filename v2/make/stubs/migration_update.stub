@@ -1,21 +1,22 @@
 package migrations
 
 import (
+	"errors"
+
 	"gorm.io/gorm"
 
 	"github.com/gtkit/migrate/v2/migration"
 )
 
 func init() {
-	up := func(db *gorm.DB) error {
-		// TODO: 补全对 `{{TableName}}` 的显式结构变更（勿用自动迁移）。大表建议标注在线 DDL 策略，例如：
-		//   ALTER TABLE `{{TableName}}` MODIFY COLUMN `xxx` VARCHAR(128) NOT NULL, ALGORITHM=INPLACE, LOCK=NONE
-		return db.Exec("ALTER TABLE `{{TableName}}` /* TODO: 变更定义 */").Error
+	up := func(*gorm.DB) error {
+		// TODO: 用迁移文件内的 Go 结构体和显式迁移方法定义变更。
+		return errors.New("complete the forward schema change for {{TableName}}")
 	}
 
-	down := func(db *gorm.DB) error {
-		// TODO: 补全与 up 对应的反向变更；无法回滚时改用 migration.Irreversible 标记为不可逆。
-		return db.Exec("ALTER TABLE `{{TableName}}` /* TODO: 反向变更定义 */").Error
+	down := func(*gorm.DB) error {
+		// TODO: 用 Go 结构体补全反向变更。无法回滚时改用 migration.AddIrreversible 注册。
+		return errors.New("complete the reverse schema change for {{TableName}}")
 	}
 
 	migration.Add("{{FileName}}", up, down)

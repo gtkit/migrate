@@ -1,19 +1,8 @@
 package migrations
 
-import (
-	"gorm.io/gorm"
-
-	"github.com/gtkit/migrate/v2/migration"
-)
+import "github.com/gtkit/migrate/v2/migration"
 
 func init() {
-	up := func(db *gorm.DB) error {
-		// 幂等：列不存在则跳过。
-		if !db.Migrator().HasColumn("{{TableName}}", "{{ColumnName}}") {
-			return nil
-		}
-		return db.Exec({{DropColumnSQL}}).Error
-	}
-
-{{DownAndRegister}}
+	column := {{ColumnSpec}}
+{{DropRegistration}}
 }

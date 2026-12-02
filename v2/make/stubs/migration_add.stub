@@ -1,27 +1,8 @@
 package migrations
 
-import (
-	"gorm.io/gorm"
-
-	"github.com/gtkit/migrate/v2/migration"
-)
+import "github.com/gtkit/migrate/v2/migration"
 
 func init() {
-	up := func(db *gorm.DB) error {
-{{AddColumnTodo}}		const statement = {{AddColumnSQL}}
-		exists, err := migration.MySQLAddColumnMatches(db, "{{TableName}}", "{{ColumnName}}", statement)
-		if err != nil || exists {
-			return err
-		}
-		return db.Exec(statement).Error
-	}
-
-	down := func(db *gorm.DB) error {
-		if !db.Migrator().HasColumn("{{TableName}}", "{{ColumnName}}") {
-			return nil
-		}
-		return db.Exec({{DropColumnSQL}}).Error
-	}
-
-	migration.Add("{{FileName}}", up, down)
+{{ColumnTodo}}	column := {{ColumnSpec}}
+	migration.Add("{{FileName}}", column.Add, column.Drop)
 }

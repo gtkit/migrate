@@ -1,27 +1,8 @@
 package migrations
 
-import (
-	"gorm.io/gorm"
-
-	"github.com/gtkit/migrate/v2/migration"
-)
+import "github.com/gtkit/migrate/v2/migration"
 
 func init() {
-	up := func(db *gorm.DB) error {
-		exists, err := {{IndexMatch}}
-		if err != nil || exists {
-			return err
-		}
-		return db.Exec({{AddIndexSQL}}).Error
-	}
-
-	down := func(db *gorm.DB) error {
-		exists, err := {{IndexMatch}}
-		if err != nil || !exists {
-			return err
-		}
-		return db.Exec({{DropIndexSQL}}).Error
-	}
-
-	migration.Add("{{FileName}}", up, down)
+	index := {{IndexSpec}}
+	migration.Add("{{FileName}}", index.Create, index.Drop)
 }

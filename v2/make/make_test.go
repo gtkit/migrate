@@ -171,7 +171,7 @@ func TestMakeMigrationDropColumnMarksIrreversibleDown(t *testing.T) {
 	}
 }
 
-func TestMakeMigrationAddWithAfterGeneratesRawSQL(t *testing.T) {
+func TestMakeMigrationAddWithAfter(t *testing.T) {
 	resetMakeTestState(t)
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
@@ -190,18 +190,12 @@ func TestMakeMigrationAddWithAfterGeneratesRawSQL(t *testing.T) {
 	assertGoFileParses(t, migrations[0])
 
 	content := readFile(t, migrations[0])
-	if !strings.Contains(content, "ALTER TABLE `orders` ADD COLUMN `pay_mch_id`") {
-		t.Fatalf("expected raw SQL ADD COLUMN, got:\n%s", content)
-	}
-	if !strings.Contains(content, "AFTER `pay_channel`") {
-		t.Fatalf("expected AFTER clause, got:\n%s", content)
-	}
-	if strings.Contains(content, "AddColumn(") {
-		t.Fatalf("raw SQL stub should not use Migrator().AddColumn, got:\n%s", content)
+	if !strings.Contains(content, `migration.MySQLColumn{Table: "orders", Name: "pay_mch_id", After: "pay_channel"}`) {
+		t.Fatalf("expected a column definition with its position, got:\n%s", content)
 	}
 }
 
-func TestMakeMigrationAddWithoutAfterGeneratesRawSQL(t *testing.T) {
+func TestMakeMigrationAddWithoutAfter(t *testing.T) {
 	resetMakeTestState(t)
 	tmpDir := t.TempDir()
 	chdirForTest(t, tmpDir)
@@ -220,14 +214,8 @@ func TestMakeMigrationAddWithoutAfterGeneratesRawSQL(t *testing.T) {
 	assertGoFileParses(t, migrations[0])
 
 	content := readFile(t, migrations[0])
-	if !strings.Contains(content, "ALTER TABLE `users` ADD COLUMN `email`") {
-		t.Fatalf("default add (no --after) should generate raw SQL ADD COLUMN, got:\n%s", content)
-	}
-	if strings.Contains(content, "AddColumn(") {
-		t.Fatalf("raw SQL stub should not use Migrator().AddColumn, got:\n%s", content)
-	}
-	if strings.Contains(content, "AFTER `") {
-		t.Fatalf("add without --after should not contain an AFTER clause, got:\n%s", content)
+	if !strings.Contains(content, `migration.MySQLColumn{Table: "users", Name: "email"}`) {
+		t.Fatalf("expected a column definition without an explicit position, got:\n%s", content)
 	}
 }
 
@@ -557,8 +545,7 @@ func TestMakeMigrationCreateFromModel(t *testing.T) {
 	}
 }
 
-// TestMakeMigrationAddWithColumnDefinition 验证 --type/--not-null/--default/--comment（可与 --after 组合）
-// 生成完整 SQL、无 TODO，且 COMMENT 中的单引号被转义.
+// TestMakeMigrationAddWithColumnDefinition 验证列类型、约束、注释和位置写入结构体。
 func TestMakeMigrationAddWithColumnDefinition(t *testing.T) {
 	resetMakeTestState(t)
 	tmpDir := t.TempDir()
@@ -573,20 +560,20 @@ func TestMakeMigrationAddWithColumnDefinition(t *testing.T) {
 	}
 	assertGoFileParses(t, migrations[0])
 	content := readFile(t, migrations[0])
-	want := "ALTER TABLE `users` ADD COLUMN `email` VARCHAR(128) NOT NULL DEFAULT '' COMMENT '用户''邮箱' AFTER `name`"
+	want := `migration.MySQLColumn{Table: "users", Name: "email", Type: "VARCHAR(128)", NotNull: true, Default: new("''"), Comment: "用户'邮箱", After: "name"}`
 	if !strings.Contains(content, want) {
-		t.Fatalf("expected complete ADD COLUMN %q, got:\n%s", want, content)
+		t.Fatalf("expected complete column definition %q, got:\n%s", want, content)
 	}
 	if strings.Contains(content, "TODO") {
 		t.Fatalf("complete column definition must not leave a TODO:\n%s", content)
 	}
 
-	// 只给 --type，不带修饰：无 NOT NULL/DEFAULT/COMMENT.
+	// 只给 --type 时，结构体保留其余字段的零值。
 	resetMakeTestState(t)
 	executeMakeCommand(t, "migration", "add_age_to_users_table", "--type", "INT")
 	migrations, _ = filepath.Glob(filepath.Join(tmpDir, "database/migrations/*_add_age_to_users_table.go"))
 	content = readFile(t, migrations[0])
-	if !strings.Contains(content, "ADD COLUMN `age` INT, ALGORITHM=INPLACE, LOCK=NONE") || strings.Contains(content, "NOT NULL") {
+	if !strings.Contains(content, `migration.MySQLColumn{Table: "users", Name: "age", Type: "INT"}`) {
 		t.Fatalf("--type alone should emit the bare type, got:\n%s", content)
 	}
 }
@@ -742,8 +729,7 @@ func TestSnapshotRenderingHelpers(t *testing.T) {
 	}
 }
 
-// TestMakeMigrationAddIndex 验证加索引迁移的生成内容：默认索引名、在线 DDL 策略、
-// 索引定义校验、可逆的 down（不是 Irreversible）、无 TODO.
+// TestMakeMigrationAddIndex 验证加索引的结构体定义和正反向操作。
 func TestMakeMigrationAddIndex(t *testing.T) {
 	resetMakeTestState(t)
 	tmpDir := t.TempDir()
@@ -759,9 +745,8 @@ func TestMakeMigrationAddIndex(t *testing.T) {
 	content := readFile(t, migrations[0])
 
 	for _, want := range []string{
-		"ALTER TABLE `users` ADD INDEX `idx_users_email` (`email`), ALGORITHM=INPLACE, LOCK=NONE",
-		"ALTER TABLE `users` DROP INDEX `idx_users_email`, ALGORITHM=INPLACE, LOCK=NONE",
-		`migration.MySQLIndexMatches(db, "users", "idx_users_email", false, "email")`,
+		`migration.MySQLIndex{Table: "users", Name: "idx_users_email", Columns: []string{"email"}}`,
+		`index.Create, index.Drop)`,
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("generated index migration missing %q:\n%s", want, content)
@@ -789,14 +774,14 @@ func TestMakeMigrationAddIndexOptions(t *testing.T) {
 			arg:  "add_index_email_status_to_users_table",
 			glob: "*_add_index_email_status_to_users_table.go",
 			args: []string{"--unique", "--columns", "email, status"},
-			want: "ADD UNIQUE INDEX `idx_users_email_status` (`email`, `status`)",
+			want: `Name: "idx_users_email_status", Columns: []string{"email", "status"}, Unique: true`,
 		},
 		{
 			name: "custom name",
 			arg:  "add_index_email_to_users_table",
 			glob: "*_add_index_email_to_users_table.go",
 			args: []string{"--index-name", "uk_users_email"},
-			want: "ADD INDEX `uk_users_email` (`email`)",
+			want: `Name: "uk_users_email", Columns: []string{"email"}`,
 		},
 	}
 
@@ -962,10 +947,9 @@ func TestMakeMigrationDropColumnReversible(t *testing.T) {
 		"drop_column_email_from_users_table", "--type", "VARCHAR(128)", "--not-null", "--default", "''")
 
 	for _, want := range []string{
-		"ALTER TABLE `users` DROP COLUMN `email`, ALGORITHM=INPLACE, LOCK=NONE",
-		"ALTER TABLE `users` ADD COLUMN `email` VARCHAR(128) NOT NULL DEFAULT '', ALGORITHM=INPLACE, LOCK=NONE",
-		"重建的只是列结构",
-		`HasColumn("users", "email")`,
+		`migration.MySQLColumn{Table: "users", Name: "email", Type: "VARCHAR(128)", NotNull: true, Default: new("''")}`,
+		`column.Drop, column.Add)`,
+		"已删除的数据无法恢复",
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("reversible drop_column missing %q:\n%s", want, content)
@@ -1008,7 +992,7 @@ func TestMakeMigrationRenameUsesPhysicalTableNames(t *testing.T) {
 func TestMakeMigrationDropIndexReversible(t *testing.T) {
 	content := generateMigration(t, "*_drop_index_email_from_users_table.go", "drop_index_email_from_users_table")
 	// 默认名与 add_index 对齐，且不再需要人工确认.
-	if !strings.Contains(content, "ALTER TABLE `users` DROP INDEX `idx_users_email`, ALGORITHM=INPLACE, LOCK=NONE") {
+	if !strings.Contains(content, `migration.MySQLIndex{Table: "users", Name: "idx_users_email"}`) {
 		t.Fatalf("drop_index should default to the same name as add_index:\n%s", content)
 	}
 	if strings.Contains(content, "TODO") {
@@ -1021,8 +1005,8 @@ func TestMakeMigrationDropIndexReversible(t *testing.T) {
 	content = generateMigration(t, "*_drop_index_email_status_from_users_table.go",
 		"drop_index_email_status_from_users_table", "--columns", "email,status", "--unique")
 	for _, want := range []string{
-		"DROP INDEX `idx_users_email_status`, ALGORITHM=INPLACE, LOCK=NONE",
-		"ADD UNIQUE INDEX `idx_users_email_status` (`email`, `status`), ALGORITHM=INPLACE, LOCK=NONE",
+		`migration.MySQLIndex{Table: "users", Name: "idx_users_email_status", Columns: []string{"email", "status"}, Unique: true}`,
+		`index.Drop, index.Create)`,
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("reversible drop_index missing %q:\n%s", want, content)
@@ -1035,7 +1019,7 @@ func TestMakeMigrationDropIndexReversible(t *testing.T) {
 	// --index-name 覆盖默认名.
 	content = generateMigration(t, "*_drop_index_email_from_users_table.go",
 		"drop_index_email_from_users_table", "--index-name", "uk_users_email")
-	if !strings.Contains(content, "DROP INDEX `uk_users_email`") {
+	if !strings.Contains(content, `Name: "uk_users_email"`) {
 		t.Fatalf("--index-name should override the default:\n%s", content)
 	}
 }
@@ -1045,22 +1029,13 @@ func TestMakeMigrationModifyColumn(t *testing.T) {
 	content := generateMigration(t, "*_modify_email_of_users_table.go",
 		"modify_email_of_users_table", "--type", "VARCHAR(255)", "--not-null", "--comment", "邮箱")
 
-	if !strings.Contains(content, "ALTER TABLE `users` MODIFY COLUMN `email` VARCHAR(255) NOT NULL COMMENT '邮箱'\"") {
+	if !strings.Contains(content, `current := migration.MySQLColumn{Table: "users", Name: "email", Type: "VARCHAR(255)", NotNull: true, Comment: "邮箱"}`) {
 		t.Fatalf("modify up should be fully generated:\n%s", content)
 	}
-	// 改列不预填在线 DDL 策略：MODIFY COLUMN 改类型时 INPLACE 多数不被支持，
-	// 预填会让生成的 SQL 直接报错。策略只在模板注释里说明，不进 SQL。
-	for line := range strings.SplitSeq(content, "\n") {
-		if strings.Contains(line, "db.Exec(") && strings.Contains(line, "ALGORITHM=") {
-			t.Fatalf("modify must not pre-fill an online DDL algorithm in SQL:\n%s", line)
+	for _, want := range []string{"TODO: 填写变更前的列定义", `previous := migration.MySQLColumn{Table: "users", Name: "email"}`, `current.Modify, previous.Modify)`} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("modify migration missing %q:\n%s", want, content)
 		}
-	}
-	// down 保留成型骨架与 TODO：lint 会拦住未补全的迁移，强制先想清楚怎么退.
-	if !strings.Contains(content, "MODIFY COLUMN `email` /* TODO: 变更前的列定义 */") {
-		t.Fatalf("modify down should keep a shaped TODO skeleton:\n%s", content)
-	}
-	if strings.Contains(content, "AFTER") || strings.Contains(content, "ADD COLUMN") {
-		t.Fatalf("modify must not emit ADD COLUMN or AFTER:\n%s", content)
 	}
 }
 
@@ -1162,7 +1137,7 @@ func TestParseMigrationNameAmbiguousSeparator(t *testing.T) {
 func TestMigrationPreservesSingularPhysicalTable(t *testing.T) {
 	content := generateMigration(t, "*_drop_column_email_from_audit_log_table.go",
 		"drop_column_email_from_audit_log_table", "--type", "VARCHAR(128)")
-	for _, want := range []string{`HasColumn("audit_log", "email")`, "ALTER TABLE `audit_log` DROP COLUMN", "ALTER TABLE `audit_log` ADD COLUMN"} {
+	for _, want := range []string{`migration.MySQLColumn{Table: "audit_log", Name: "email"`, `column.Drop, column.Add)`} {
 		if !strings.Contains(content, want) {
 			t.Errorf("generated migration missing %q:\n%s", want, content)
 		}
@@ -1217,16 +1192,10 @@ func TestSnapshotRejectsInaccessibleTypeBeforeWriting(t *testing.T) {
 	}
 }
 
-func TestGeneratedAddColumnUsesItsOwnDefinitionForReconciliation(t *testing.T) {
+func TestGeneratedAddColumnPreservesComment(t *testing.T) {
 	content := generateMigration(t, "*_add_email_to_users_table.go",
 		"add_email_to_users_table", "--type", "VARCHAR(64)", "--comment", "{{TableName}}")
-	up, _, _ := strings.Cut(content, "down := ")
-	if !strings.Contains(up, "ADD COLUMN `email` VARCHAR(64)") ||
-		!strings.Contains(up, `MySQLAddColumnMatches(db, "users", "email", statement)`) ||
-		!strings.Contains(up, "db.Exec(statement)") {
-		t.Fatalf("Up must check the same ADD COLUMN used for creation:\n%s", up)
-	}
-	if !strings.Contains(up, "COMMENT '{{TableName}}'") {
-		t.Fatalf("template rendering changed the supplied column comment:\n%s", up)
+	if !strings.Contains(content, `Comment: "{{TableName}}"`) {
+		t.Fatalf("template rendering changed the supplied column comment:\n%s", content)
 	}
 }

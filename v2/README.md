@@ -4,7 +4,7 @@
 
 传入 PostgreSQL 或其他未支持的 GORM 方言时，迁移操作会在访问数据库前返回错误。SQLite 用于项目内的内存测试和示例。
 
-`make migration` 的模板 SQL 使用 MySQL 语法。`migrate lint` 会检查 MySQL 的在线 DDL 策略。
+**迁移文件一律使用 Go 结构体描述变更，禁止原生 SQL。** 正式构建须接入迁移源码检查，发现原生 DDL 或其他 SQL 会停止构建。[迁移文件编写与构建](#迁移文件编写与构建)
 
 ## 特性
 
@@ -14,7 +14,8 @@
 - `lint` 命令检查 migration 文件、registry 和已执行记录漂移
 - 结构化日志接口，可注入 zap / zerolog 等
 - Lock name 可配置，同一数据库多项目共存不冲突
-- `make migration` 按物理表名自动从模型源码生成建表快照，模型缺失时生成迁移和 model/repository 脚手架，`add --type ...` 生成完整的加列 SQL，`add_index_*` 生成带在线 DDL 策略的加索引 SQL
+- `make migration` 按表名从模型源码生成建表快照，列和索引变更使用 Go 结构体
+- `migratecheck` 在正式构建前检查迁移源码，发现原生 SQL 时报告文件和行号
 - `make ddl diff` 可对比当前模型生成的 strict DDL 与已提交 SQL 文件
 - 所有操作返回 `error`，不在库内调用 `os.Exit`
 
@@ -42,7 +43,8 @@ go get github.com/gtkit/migrate/v2@latest
 | 命令 | 作用 | 典型用途 |
 |------|------|----------|
 | `make model <name>` | 生成 model + repository 默认代码 | 新建业务实体 |
-| `make migration <name>` | 生成 migration 文件 | 新建表、加列、删列、删索引 |
+| `make migration <name>` | 生成结构体迁移 | 新建表、列与索引变更 |
+| `migratecheck -dir <path>` | 检查迁移源码是否包含原生 SQL | 正式构建前 |
 | `make ddl <model>` | 生成 strict create-table DDL | 提交 DDL 文件、对齐 schema |
 | `make ddl diff <model>` | 比较当前模型 DDL 与已提交 SQL | CI 检查 schema 漂移 |
 | `migrate pending` | 查看待执行 migration | 上线前确认 |
@@ -177,6 +179,15 @@ migrate.Setup(db,
 
 ### 3. 创建迁移文件
 
+#### 迁移文件编写与构建
+
+**每个迁移的正向与反向操作都必须用 Go 结构体描述变更，并调用显式的迁移方法。迁移源码禁止手写、拼接、嵌入或执行原生 SQL。**
+
+- 建表使用迁移文件内独立的 GORM 结构体快照。列和索引可使用迁移结构体 `migration.MySQLColumn`、`migration.MySQLIndex`，也可使用本地模型快照和显式的 `db.Migrator()` 方法。
+- 正式构建先扫描配置的迁移目录及其子目录。发现 `CREATE TABLE`、`ALTER TABLE`、`DROP TABLE`、其他原生 SQL、`db.Exec`、`db.Raw` 或独立的 `.sql` 文件时，报告 `文件:行:列` 并以非零状态终止构建。Go 注释和正常的 GORM 标签可以保留。
+- 应用项目须将 `migratecheck` 设为正式构建的前置步骤。自定义迁移目录时，检查路径须与 `WithMigrationDir` 一致。[构建目标示例](#6-makefile-集成)
+- 接入前先将已有原生 SQL 迁移等价改写为结构体，保留原迁移文件名及正反向行为。由 `make ddl` 生成的审查快照放在独立的 `database/ddl/`。
+
 #### 3.1 `make model`
 
 生成一个基础 model 和 repository：
@@ -222,10 +233,10 @@ myapp make migration rename_users_to_accounts_table
 # 添加字段到表
 myapp make migration add_email_to_users_table
 
-# 添加字段并给出完整列定义：生成可直接执行的 ADD COLUMN，不留 TODO
+# 添加字段并生成完整的列结构体定义
 myapp make migration add_email_to_users_table --type 'VARCHAR(128)' --not-null --default "''" --comment '邮箱'
 
-# 添加字段并指定位置（MySQL AFTER）；不给 --type 时列定义以 TODO 占位待补全
+# 添加字段并指定位置。未传 --type 时在结构体中补全类型
 myapp make migration add_email_to_users_table --after phone
 
 # 要求 users 已有模型，找不到时直接报错
@@ -237,7 +248,7 @@ myapp make migration add_index_email_to_users_table
 # 唯一复合索引
 myapp make migration add_index_email_status_to_users_table --unique --columns email,status
 
-# 修改字段类型（up 完整生成，down 留成型骨架待补全）
+# 修改字段类型。生成后补全原列结构体
 myapp make migration modify_email_of_users_table --type 'VARCHAR(255)' --not-null
 
 # 删除字段；给出原列定义即可生成真实回滚
@@ -253,23 +264,21 @@ myapp make migration drop_index_email_from_users_table --columns email
 |------|------|----------|
 | `create_<table>_table` | `create_users_table` | 从模型目录生成字段快照。模型缺失时生成基础字段、`TODO` 及 model/repository 脚手架 |
 | `create_<table>_table --from-model` | `create_users_table --from-model` | 要求已有模型。兼容显式注册的模型，也可直接读取源码。缺失时报错且不生成文件 |
-| `update_<table>_table` | `update_users_table` | 生成 up/down 各一段 raw `ALTER TABLE` 骨架，`TODO` 待补全 |
+| `update_<table>_table` | `update_users_table` | 生成正反向回调，填写结构体和显式迁移操作 |
 | `rename_<old>_to_<new>_table` | `rename_users_to_accounts_table` | 生成两次方向相反的 `RenameTable` 调用，固定旧表名和新表名 |
-| `add_<column>_to_<table>_table` | `add_email_to_users_table` | 生成 **raw SQL** 加列 migration，列类型/约束以 `TODO` 占位待补全 |
-| `add_<column>_to_<table>_table --type <T> [--not-null] [--default <expr>] [--comment <c>]` | `add_email_to_users_table --type 'VARCHAR(128)' --not-null --default "''" --comment '邮箱'` | 生成完整可执行的 `ADD COLUMN`，不含 `TODO`；`--not-null`/`--default`/`--comment` 必须与 `--type` 同时给出，否则报错 |
-| `add_<column>_to_<table>_table --after <col>` | `add_email_to_users_table --after phone` | 在 `ADD COLUMN` 后追加 `AFTER <col>` 子句（MySQL 列定位），可与 `--type` 组合 |
-| `add_index_<column>_to_<table>_table [--unique] [--index-name <n>] [--columns a,b]` | `add_index_email_to_users_table` | 生成 raw `ADD INDEX` migration，默认索引名 `idx_<表>_<列...>`、默认标注 `ALGORITHM`/`LOCK`；`down` 是对应的 `DROP INDEX`（可回滚，不是不可逆） |
-| `modify_<column>_of_<table>_table --type <T> [...]` | `modify_email_of_users_table --type 'VARCHAR(255)'` | 生成 raw `MODIFY COLUMN` migration，up 由参数完整生成，`down` 是同形骨架并把旧定义留为 `TODO` |
-| `drop_column_<column>_from_<table>_table [--type <T> ...]` | `drop_column_email_from_users_table --type 'VARCHAR(128)'` | 生成 raw `DROP COLUMN` migration；给出原列定义时 `down` 重建该列，否则标记为不可逆 |
-| `drop_index_<column>_from_<table>_table [--columns a,b] [--unique]` | `drop_index_email_from_users_table --columns email` | 生成 raw `DROP INDEX` migration，索引名默认与 `add_index` 一致；给出原索引列时 `down` 重建该索引，否则标记为不可逆 |
+| `add_<column>_to_<table>_table` | `add_email_to_users_table` | 生成列结构体及正反向操作，待填写列类型 |
+| `add_<column>_to_<table>_table --type <T> [--not-null] [--default <expr>] [--comment <c>]` | `add_email_to_users_table --type 'VARCHAR(128)' --not-null --default "''" --comment '邮箱'` | 按参数填完整的列结构体；`--not-null`/`--default`/`--comment` 必须与 `--type` 同时给出，否则报错 |
+| `add_<column>_to_<table>_table --after <col>` | `add_email_to_users_table --after phone` | 将新列位置保存到结构体的 `After` 字段，可与 `--type` 组合 |
+| `add_index_<column>_to_<table>_table [--unique] [--index-name <n>] [--columns a,b]` | `add_index_email_to_users_table` | 生成索引结构体，正向创建索引、反向删除索引，默认名为 `idx_<表>_<列...>` |
+| `modify_<column>_of_<table>_table --type <T> [...]` | `modify_email_of_users_table --type 'VARCHAR(255)'` | 生成变更后的列结构体，回滚需要补全原列定义 |
+| `drop_column_<column>_from_<table>_table [--type <T> ...]` | `drop_column_email_from_users_table --type 'VARCHAR(128)'` | 使用列结构体删除该列。给出原列定义时可重建该列，否则标记为不可逆 |
+| `drop_index_<column>_from_<table>_table [--columns a,b] [--unique]` | `drop_index_email_from_users_table --columns email` | 使用索引结构体删除索引。索引名默认与 `add_index` 一致。给出原索引列时可重建，否则标记为不可逆 |
 
-> **迁移模板均自包含、显式、可审查**：都不 import 业务 model、不使用 `AutoMigrate`（避免随 model 演进漂移）。带 `TODO` 占位的模板需补全（大表建议标注 `ALGORITHM`/`LOCK` 在线 DDL 策略）后才能通过 `migrate lint`。
+> **迁移使用当时的结构体定义**。通过 `migrate lint` 验证迁移自包含性与待补全项。改列回滚需要填写变更前的完整列定义。
 >
-> 加列、删列、加索引、删索引这些**完整生成**的语句默认带 `ALGORITHM=INPLACE, LOCK=NONE`（已在 MySQL 8.0 上逐条验证可执行），默认产出即可通过 `migrate lint` 的在线 DDL 检查。`LOCK=NONE` 的含义是：MySQL 若无法在不阻塞写入的前提下完成变更，会**直接报错**而不是悄悄锁表。
+> 加列、删列、加索引和删索引由库内部使用 `ALGORITHM=INPLACE, LOCK=NONE` 执行。MySQL 无法在保持写入可用时完成这些操作会返回错误。改列的算法由 MySQL 按实际变更决定。
 >
-> `modify_*` 与 `update_*` 是待补全骨架，**不预填**策略子句：`MODIFY COLUMN` 只有少数场景（如 VARCHAR 扩容）支持 `ALGORITHM=INPLACE`，缩短长度或跨类型转换都要求 `ALGORITHM=COPY`，预填一个多数情况下会报错的值比不填更糟。策略由你按实际变更决定，`migrate lint` 的 `missing_online_ddl` 会提醒。
->
-> 迁移 SQL、快照和存在性检查使用命令中指定的物理表名。表名、列名、索引名统一按标识符白名单校验（字母、数字、下划线，不以数字开头，不超过 64 字符），不合法时生成期直接报错、不落盘。以数字开头的表名虽然 MySQL 允许，但无法用于 `create` 的快照 struct 名，故一并拒绝；这类表请手写迁移。
+> 结构体和对象检查使用命令中指定的物理表名。表名、列名、索引名统一按标识符白名单校验（字母、数字、下划线，不以数字开头，不超过 64 字符），不合法时生成期直接报错、不落盘。以数字开头的表名虽然 MySQL 允许，但无法用于 `create` 的快照 struct 名，故一并拒绝；这类表请手写迁移。
 >
 > 列或索引迁移名里的 `_to_` / `_from_` / `_of_` 出现**多于一次**时无法判断哪一段是表名（列名可能自带分隔符如 `reply_to_id`，表名同样可能如 `order_to_shipment`），生成器直接报错，用 `--table <表名>` 显式指定即可：
 >
@@ -278,7 +287,7 @@ myapp make migration drop_index_email_from_users_table --columns email
 > myapp make migration add_reply_to_id_to_messages_table --table messages
 > ```
 >
-> `--after` 仅对 `add_*` 模式生效，通过在 raw `ALTER TABLE ... ADD COLUMN` 后追加 `AFTER <col>` 实现。注意列的物理顺序在 MySQL 中仅影响展示，不影响功能。
+> `--after` 可指定加列的位置。删列迁移提供完整原列定义时，也可用它指定重建的位置。
 >
 > 普通建表命令从 `internal/models` 读取模型，目录可用 `WithModelDir` 或 `--model-dir` 覆盖。源码快照保留同包模型及类型的当时定义。模型使用动态表名或依赖自定义数据库类型方法时，生成器会报错。这类模型可使用原有的注册方式加 `--from-model`。
 
@@ -287,20 +296,6 @@ myapp make migration drop_index_email_from_users_table --columns email
 新生成的 MySQL 建表、加列和加索引迁移会核对现有定义。对象缺失时执行创建，定义一致时保留对象并登记为已应用。定义不同、读取失败或无法确认一致时，迁移报错并保持待执行。登记后，回滚按迁移文件里的 Down 删除对应对象，包括原先已存在的对象。
 
 重命名命令使用两个不同的物理表名和一个 `_to_` 分隔符。生成的 Up 和 Down 可直接执行，目标表名已存在时会返回数据库错误。业务模型的 `TableName()` 由应用在切换到新表时更新。
-
-不同 action 使用不同的 migration 模板：
-
-| action | up 行为 | down 行为 |
-|--------|---------|-----------|
-| `create` | 快照 struct `CreateTable`，同名时返回数据库错误 | `DropTable` |
-| `update` | raw `ALTER TABLE` 骨架（TODO 待补全） | raw 反向 `ALTER` 骨架（TODO 待补全） |
-| `rename` | 将旧表名改为新表名 | 将新表名改回旧表名 |
-| `add`（列） | raw `ADD COLUMN`，同名时返回数据库错误。无 `--type` 时列定义待补全 | raw `DROP COLUMN`（带存在性检查） |
-| `add_index` | raw `ADD INDEX`（带存在性检查） | raw `DROP INDEX`（带存在性检查） |
-| `modify` | raw `MODIFY COLUMN`（无 `--type` 时列定义为 TODO） | raw `MODIFY COLUMN` 骨架，旧定义为 TODO |
-| `drop`（表） | `DropTable`（带存在性检查） | 标记为不可逆，需人工补全 |
-| `drop_column` | raw `DROP COLUMN`（带存在性检查） | 给出 `--type` 时重建该列，否则不可逆 |
-| `drop_index` | raw `DROP INDEX`（带存在性检查） | 给出 `--columns` 时重建该索引，否则不可逆 |
 
 示例（`create`）——迁移文件**自包含表结构快照，有意不引用业务 model**：业务 model 会随需求演进，而迁移必须锁定「创建当时」的结构；引用业务 model 的迁移会被 `migrate lint` 以 `non_self_contained` 判为 error：
 
@@ -552,6 +547,16 @@ include migrate.mk
 
 ```makefile
 MIGRATE_ENV = $(if $(ENV),$(ENV),dev)
+MIGRATION_DIR ?= database/migrations
+
+.PHONY: build check-migrations
+
+# 正式构建先检查迁移源码。
+build: check-migrations
+	go build .
+
+check-migrations:
+	go run github.com/gtkit/migrate/v2/cmd/migratecheck -dir "$(MIGRATION_DIR)"
 
 # ─── migrate 命令 ───────────────────────────────────────
 
@@ -608,6 +613,7 @@ ddl-diff:               ## 对比 DDL 漂移: make ddl-diff user / make ddl-diff
 | `make migrate-down` | `migrate down --force` | 回滚最后一批迁移 |
 | `make migrate-status` | `migrate status` | 查看迁移状态 |
 | `make migrate-pending` | `migrate pending` | 预览待执行迁移 |
+| `make build` | `migratecheck` 后执行 `go build` | 检查迁移源码并构建应用 |
 | `make migrate-lint` | `migrate lint` | 检查漂移和回滚风险 |
 | `make migrate-lint-strict` | `migrate lint --strict` | 严格模式，CI 推荐 |
 | `make model user` | `make model user` | 生成 model + repository |
@@ -769,121 +775,66 @@ myapp migrate up
 myapp migrate status
 ```
 
-#### 7.3 给已有表加字段：`add --type`
+#### 7.3 给已有表加字段
 
 ```bash
-myapp make migration add_phone_to_users_table \
-    --type 'VARCHAR(32)' --not-null --default "''" --comment '手机号' --after email
+myapp make migration add_phone_to_users_table --type 'VARCHAR(32)' \
+  --not-null --default "''" --comment '手机号' --after email
 ```
 
-生成的 up/down 是一对显式 raw SQL，不留 `TODO`：
+生成的迁移用结构体保存类型、约束、默认值和列位置。
 
 ```go
 func init() {
-	up := func(db *gorm.DB) error {
-		// 幂等：列已存在则跳过，重复执行无副作用。
-		if db.Migrator().HasColumn("users", "phone") {
-			return nil
-		}
-		return db.Exec("ALTER TABLE `users` ADD COLUMN `phone` VARCHAR(32) NOT NULL DEFAULT '' COMMENT '手机号' AFTER `email`").Error
-	}
-
-	down := func(db *gorm.DB) error {
-		if !db.Migrator().HasColumn("users", "phone") {
-			return nil
-		}
-		return db.Exec("ALTER TABLE `users` DROP COLUMN `phone`").Error
-	}
-
-	migration.Add("2026_09_20_130000_add_phone_to_users_table", up, down)
+    column := migration.MySQLColumn{
+        Table: "users", Name: "phone", Type: "VARCHAR(32)",
+        NotNull: true, Default: new("''"), Comment: "手机号", After: "email",
+    }
+    migration.Add("2026_09_20_120100_add_phone_to_users_table", column.Add, column.Drop)
 }
 ```
 
-- `--not-null`、`--default`、`--comment` 必须与 `--type` 同时给出，否则报错不落盘。`--default` 原样拼入 SQL，字符串默认值自己带引号（`"''"`、`"'active'"`），数值与表达式直接写（`0`、`CURRENT_TIMESTAMP`）。`--comment` 里的单引号会自动转义。
-- 不给 `--type` 时列定义以 `/* TODO: 列定义 */` 占位，`migrate lint` 会以 `unfilled_placeholder` 拦住，补全前 `up` 不会通过 lint。
-- 大表加列请在 SQL 末尾补 `, ALGORITHM=INPLACE, LOCK=NONE`（MySQL 8.0 加列多数场景可用 `ALGORITHM=INSTANT`）。`migrate lint` 对缺在线 DDL 策略的 `ALTER TABLE` 报 warning，`--strict` 下视为失败。
-- 同步更新业务 model 加上 `Phone` 字段，再 `myapp make ddl users` 与 `myapp make ddl diff users` 确认 model 与落盘 DDL 一致。
+`--not-null`、`--default`、`--comment` 要和 `--type` 一起使用。字符串默认值使用带 SQL 引号的默认值表达式，如 `"''"`、`"'active'"`。数值与函数可写 `0` 或 `CURRENT_TIMESTAMP`。
 
-#### 7.4 加索引：`add_index`
+#### 7.4 添加索引
 
 ```bash
-# 单列索引，索引名默认 idx_users_email
-myapp make migration add_index_email_to_users_table
-
-# 唯一索引
-myapp make migration add_index_email_to_users_table --unique
-
-# 复合索引：列名写进迁移名保持文件自解释，--columns 给出实际列
-myapp make migration add_index_email_status_to_users_table --columns email,status
-
-# 自定义索引名
-myapp make migration add_index_email_to_users_table --index-name uk_users_email
+myapp make migration add_index_email_status_to_users_table --unique --columns email,status
 ```
-
-生成的 up/down 成对且可回滚：
 
 ```go
 func init() {
-	up := func(db *gorm.DB) error {
-		exists, err := migration.MySQLIndexMatches(db, "users", "idx_users_email", false, "email")
-		if err != nil || exists {
-			return err
-		}
-		return db.Exec("ALTER TABLE `users` ADD INDEX `idx_users_email` (`email`), ALGORITHM=INPLACE, LOCK=NONE").Error
-	}
-
-	down := func(db *gorm.DB) error {
-		exists, err := migration.MySQLIndexMatches(db, "users", "idx_users_email", false, "email")
-		if err != nil || !exists {
-			return err
-		}
-		return db.Exec("ALTER TABLE `users` DROP INDEX `idx_users_email`, ALGORITHM=INPLACE, LOCK=NONE").Error
-	}
-
-	migration.Add("2026_09_20_140000_add_index_email_to_users_table", up, down)
+    index := migration.MySQLIndex{
+        Table: "users", Name: "idx_users_email_status",
+        Columns: []string{"email", "status"}, Unique: true,
+    }
+    migration.Add("2026_09_20_120200_add_index_email_status_to_users_table", index.Create, index.Drop)
 }
 ```
 
-要点：
+`--index-name` 可覆盖索引名。复合索引按 `--columns` 的顺序创建。发现同名的已有索引时，库核对定义，定义不同则报错。
 
-- 默认索引名 `idx_<表>_<列...>` 与 GORM 的默认命名策略一致：从 model tag 建表产出的索引名和这里对得上，`--index-name` 可覆盖。索引名超过 64 字符时生成期直接报错。
-- up 与 down 都默认标注 `ALGORITHM=INPLACE, LOCK=NONE`。`LOCK=NONE` 的意义是：MySQL 若无法在不阻塞写入的前提下建这个索引，会**直接报错**而不是悄悄锁表。生产上这是更安全的默认；确实需要接受锁表时，改生成的 SQL 即可。
-- 加索引会核对同名索引的唯一性、列顺序、前缀、排序方向和索引方式。定义一致时可继续登记半成功的迁移。账本无法记录索引来源，后续 `down` 会删除这个等价索引。定义不同会报错，账本保持原样。
-- `--unique` 建唯一索引；表中已有重复值时 `up` 会失败，这是预期行为，先清理数据再执行。
-- 写错形态会直接报错而不是生成错东西：`add_unique_index_*` 提示改用 `--unique`；给加列迁移传 `--unique`、给加索引迁移传 `--type` 都会报错。
-
-#### 7.5 改列类型：`modify`
+#### 7.5 修改列定义
 
 ```bash
 myapp make migration modify_email_of_users_table --type 'VARCHAR(255)' --not-null --comment '邮箱'
 ```
 
-up 由参数完整生成，down 是同形的 `MODIFY COLUMN` 骨架，把**变更前**的列定义留成 `TODO`：
+补全 `previous`，保存变更前的完整列定义。
 
 ```go
-	up := func(db *gorm.DB) error {
-		return db.Exec("ALTER TABLE `users` MODIFY COLUMN `email` VARCHAR(255) NOT NULL COMMENT '邮箱', ALGORITHM=INPLACE, LOCK=NONE").Error
-	}
-
-	down := func(db *gorm.DB) error {
-		// TODO: 填入本迁移执行前 `email` 的完整定义（MODIFY COLUMN 整体替换定义，
-		// 必须写全类型、约束与注释）；确实无法还原时改用 migration.Irreversible 标记为不可逆。
-		return db.Exec("ALTER TABLE `users` MODIFY COLUMN `email` /* TODO: 变更前的列定义 */, ALGORITHM=INPLACE, LOCK=NONE").Error
-	}
+func init() {
+    current := migration.MySQLColumn{
+        Table: "users", Name: "email", Type: "VARCHAR(255)", NotNull: true, Comment: "邮箱",
+    }
+    previous := migration.MySQLColumn{
+        Table: "users", Name: "email", Type: "VARCHAR(128)", NotNull: true, Comment: "邮箱",
+    }
+    migration.Add("2026_09_20_120300_modify_email_of_users_table", current.Modify, previous.Modify)
+}
 ```
 
-down 之所以不自动生成：`MODIFY COLUMN` 是**整体替换**列定义，工具不知道变更前那一版长什么样。留成骨架加 `TODO` 意味着 `migrate lint` 会拦住未补全的迁移，等于强制你在合并前写清楚怎么退回去,这恰恰是改列最该被强制的一步。
-
-改列的 SQL **不预填在线 DDL 策略**，这是实测后的决定。MySQL 8.0 上只有少数改列能走 `ALGORITHM=INPLACE`：
-
-| 变更 | `ALGORITHM=INPLACE` |
-|------|---------------------|
-| `VARCHAR(128)` → `VARCHAR(255)` | 可用 |
-| `VARCHAR(128)` → `VARCHAR(32)` | 报错 1846，要求 `COPY` |
-| `VARCHAR(128)` → `TEXT` | 报错 1846，要求 `COPY` |
-| `INT` → `BIGINT` | 报错 1846，要求 `COPY` |
-
-预填 `INPLACE` 会让多数改列迁移直接执行失败，所以生成器把策略留给你：确认后在语句末尾补上 `, ALGORITHM=INPLACE, LOCK=NONE`，或对大表改走 gh-ost / pt-online-schema-change。补全前 `migrate lint` 会以 `missing_online_ddl` 提醒。
+修改列类型时，MySQL 按具体变更选择算法。大表变更沿用项目现有的在线变更流程。
 
 #### 7.6 删除类变更与它们的可逆性
 
@@ -892,7 +843,7 @@ down 之所以不自动生成：`MODIFY COLUMN` 是**整体替换**列定义，�
 | 删列 | `drop_column_avatar_from_users_table --type 'VARCHAR(255)' ...` | 给出原列定义则重建该列，否则不可逆 |
 | 删索引 | `drop_index_email_from_users_table --columns email [--unique]` | 给出原索引列则重建该索引，否则不可逆 |
 | 删表 | `drop_users_table` | 始终不可逆，需人工写重建逻辑 |
-| 其他变更 | `update_users_table` | up/down 各一段 raw `ALTER TABLE` 骨架，`TODO` 待补全 |
+| 其他变更 | `update_users_table` | 使用本地 Go 结构体补全正反向回调 |
 
 要点：
 
@@ -903,7 +854,7 @@ down 之所以不自动生成：`MODIFY COLUMN` 是**整体替换**列定义，�
 
 #### 7.7 发布到生产
 
-1. 合并前跑 `myapp migrate lint --strict`，确认新迁移的时间戳前缀大于主干已有的最大值。
+1. 合并前使用 `make build` 检查并构建，再执行 `myapp migrate lint --strict`。确认新迁移的时间戳前缀大于主干已有的最大值。
 2. 对目标库做可恢复备份，在预发库按同一份代码执行 `myapp migrate up`。
 3. 以**单独的迁移 Job** 执行 `myapp migrate up`，成功后再滚动业务实例。不要让每个实例启动时各跑一次：锁能挡住并发，但其余实例会在 `WithLockTimeout` 后报错退出。
 4. Job 结束后 `myapp migrate status` 确认没有 Pending。`status` 与 `pending` 是只读命令，不加锁、不建账本表，可以随时对生产库执行。
@@ -940,9 +891,10 @@ myapp migrate mark-applied --to 2026_09_20_120000_create_users_table --force
 
 #### 7.10 CI 建议
 
-最常见的 CI 检查顺序：
+CI 先使用正式构建目标检查迁移源码。
 
 ```bash
+make build
 go test ./...
 go test -race ./...
 myapp migrate lint --strict
@@ -1003,8 +955,8 @@ Summary: 0 error(s), 1 warning(s)
 
 降低风险的实践：
 
-- **一个迁移只做一件事**，MySQL 迁移尽量写成单条 DDL，便于确认失败时数据库已经执行到哪一步。
-- 大表结构变更走 gh-ost / pt-online-schema-change，或在 raw SQL 里标注 `ALGORITHM`/`LOCK`（`migrate lint` 会对缺失项告警）。
+- **一个迁移只做一件事**。通过结构体和显式方法执行一个结构变化，便于确认失败位置。
+- 大表结构变更走 gh-ost / pt-online-schema-change。由迁移库执行的加列、删列和索引操作使用 MySQL 在线 DDL 策略。
 - 发布前先 `migrate lint` + `migrate pending` 人工确认；破坏性命令（`down`/`down-to`/`reset`/`refresh`/`fresh`）已强制 `--force`，核心生产建议在组装 CLI 时干脆不注册它们。
 
 > 说明：本工具的迁移记录表沿用业界主流的极简结构（`id/migration/batch/created_at`，与 Laravel/Rails 一致），**未引入 dirty/checksum 状态**——这是有意的取舍，代价是 MySQL 半失败的恢复靠人工，如上所述。
@@ -1195,6 +1147,7 @@ report, err := m.Lint(ctx, migration.LintOptions{})
 migrate/
 ├── migrate.go              # 入口：Setup、Config、Cobra 命令
 ├── version.go
+├── cmd/migratecheck/        # 构建前检查迁移源码
 ├── command/
 │   └── command.go          # 聚合所有命令
 ├── console/

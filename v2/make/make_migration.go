@@ -23,7 +23,7 @@ var CmdMakeMigration = &cobra.Command{
 }
 
 func init() {
-	// --after 仅对 add 操作生效：在生成的 raw SQL 中追加 AFTER 子句，把新列放在该列之后（MySQL AFTER 语义）。
+	// --after 指定新列的位置，也可用于有完整原列定义的删列回滚。
 	CmdMakeMigration.Flags().String("after", "", "For `add_*` migrations: place the new column AFTER this column (MySQL AFTER clause)")
 	CmdMakeMigration.Flags().String("type", "", "Column type for `add_*`/`modify_*`/`drop_column_*` migrations, e.g. 'VARCHAR(128)'; generates a complete definition instead of a TODO placeholder")
 	CmdMakeMigration.Flags().Bool("not-null", false, "With --type: add NOT NULL to the column definition")
@@ -80,48 +80,56 @@ func runMakeMigration(cmd *cobra.Command, args []string) error {
 			return err
 		}
 		extra["{{NewTableName}}"] = parsed.newTableName
-	case "add":
+	case "add", "modify":
 		if objectName == "index" {
 			spec, err := resolveIndexSpec(cmd, "add_index_*", tableName, columnName)
 			if err != nil {
 				return err
 			}
-			extra["{{IndexMatch}}"] = indexMatchCall(spec, tableName)
-			extra["{{AddIndexSQL}}"] = strconv.Quote(spec.AddSQL)
-			extra["{{DropIndexSQL}}"] = strconv.Quote(spec.DropSQL)
+			extra["{{IndexSpec}}"] = spec.source(tableName, true)
 			break
 		}
-		sql, todo, err := addColumnSQL(cmd, tableName, columnName)
+		ignored := []string{"unique", "index-name", "columns"}
+		if action == "modify" {
+			ignored = append(ignored, "after")
+		}
+		if err := rejectFlags(cmd.Flags(), action+"_*", ignored...); err != nil {
+			return err
+		}
+		column, complete, err := columnSpecSource(cmd.Flags(), tableName, columnName)
 		if err != nil {
 			return err
 		}
-		extra["{{AddColumnSQL}}"] = strconv.Quote(sql)
-		extra["{{AddColumnTodo}}"] = todo
-		extra["{{DropColumnSQL}}"] = strconv.Quote(dropColumnSQL(tableName, columnName))
-	case "modify":
-		sql, todo, err := modifyColumnSQL(cmd, tableName, columnName)
-		if err != nil {
-			return err
+		extra["{{ColumnSpec}}"] = column
+		extra["{{ColumnTodo}}"] = ""
+		if !complete {
+			extra["{{ColumnTodo}}"] = "\t// TODO: 在列定义中填写 Type 和所需约束。\n"
 		}
-		extra["{{ModifyColumnSQL}}"] = strconv.Quote(sql)
-		extra["{{ModifyColumnTodo}}"] = todo
 	case "drop":
 		switch objectName {
 		case "column":
-			down, err := dropColumnDown(cmd, tableName, columnName)
+			flags := cmd.Flags()
+			typ, _ := flags.GetString("type")
+			if strings.TrimSpace(typ) == "" {
+				if err := rejectFlags(flags, "drop_column_* without --type", "not-null", "default", "comment", "after"); err != nil {
+					return err
+				}
+			} else if err := rejectFlags(flags, "add_<column>_*", "unique", "index-name", "columns"); err != nil {
+				return err
+			}
+			column, complete, err := columnSpecSource(flags, tableName, columnName)
 			if err != nil {
 				return err
 			}
-			extra["{{DropColumnSQL}}"] = strconv.Quote(dropColumnSQL(tableName, columnName))
-			extra["{{DownAndRegister}}"] = dropRegistration(fileName, "column", down)
+			extra["{{ColumnSpec}}"] = column
+			extra["{{DropRegistration}}"] = dropRegistration(fileName, "column", "Add", complete)
 		case "index":
 			spec, err := resolveIndexSpec(cmd, "drop_index_*", tableName, columnName)
 			if err != nil {
 				return err
 			}
-			extra["{{IndexExists}}"] = dropIndexGuard(spec, tableName)
-			extra["{{DropIndexSQL}}"] = strconv.Quote(spec.DropSQL)
-			extra["{{DownAndRegister}}"] = dropRegistration(fileName, "index", dropIndexDown(spec, tableName))
+			extra["{{IndexSpec}}"] = spec.source(tableName, spec.ColumnsGiven)
+			extra["{{DropRegistration}}"] = dropRegistration(fileName, "index", "Create", spec.ColumnsGiven)
 		}
 	}
 
@@ -147,29 +155,15 @@ func runMakeMigration(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// onlineDDLClause 是加列、删列、加删索引这些已确认支持 INPLACE 的语句默认带的在线 DDL 策略.
-// LOCK=NONE 让 MySQL 在无法不阻塞完成变更时直接报错，而不是悄悄锁表阻塞业务写入.
-// 改列（MODIFY COLUMN）与 update 骨架不预填：它们的可行算法取决于具体变更，
-// 预填一个多数场景会报错的值比不填更糟，交由使用者决定、由 lint 提醒.
-const onlineDDLClause = ", ALGORITHM=INPLACE, LOCK=NONE"
-
-// columnTodo 是未给出 --type 时保留在生成文件里的补全提示.
-const columnTodo = "\t\t// TODO: 补全列定义（类型/约束/注释）。大表建议标注在线 DDL 策略，例如：\n" +
-	"\t\t//   `col` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '说明', ALGORITHM=INPLACE, LOCK=NONE\n"
-
-// indexSpec 是一条索引的完整定义，加索引与删索引共用：两者的 up/down 互为反向.
+// indexSpec 是加索引和删索引共用的定义。
 type indexSpec struct {
 	Name         string
-	AddSQL       string
-	DropSQL      string
 	Columns      []string
 	Unique       bool
 	ColumnsGiven bool // 是否显式给出了 --columns（删索引据此决定 down 能否重建）
 }
 
-// resolveIndexSpec 由 --unique/--index-name/--columns 解析索引定义，并拼出成对的
-// ADD INDEX / DROP INDEX 语句.默认标注在线 DDL 策略：LOCK=NONE 在无法不阻塞完成时
-// 让 MySQL 直接报错，而非悄悄锁表.
+// resolveIndexSpec 解析并校验 --unique、--index-name 和 --columns。
 func resolveIndexSpec(cmd *cobra.Command, kindLabel, tableName, columnName string) (indexSpec, error) {
 	flags := cmd.Flags()
 	if err := rejectFlags(flags, kindLabel, "type", "not-null", "default", "comment", "after"); err != nil {
@@ -207,72 +201,22 @@ func resolveIndexSpec(cmd *cobra.Command, kindLabel, tableName, columnName strin
 
 	spec.Columns = columns
 	spec.Unique, _ = flags.GetBool("unique")
-	kind := "INDEX"
-	if spec.Unique {
-		kind = "UNIQUE INDEX"
-	}
-	quoted := make([]string, len(columns))
-	for i, c := range columns {
-		quoted[i] = "`" + c + "`"
-	}
-
-	spec.AddSQL = fmt.Sprintf("ALTER TABLE `%s` ADD %s `%s` (%s)%s",
-		tableName, kind, spec.Name, strings.Join(quoted, ", "), onlineDDLClause)
-	spec.DropSQL = fmt.Sprintf("ALTER TABLE `%s` DROP INDEX `%s`%s", tableName, spec.Name, onlineDDLClause)
 	return spec, nil
 }
 
-// dropColumnDown 生成删列迁移的 down：给出 --type 时重建列结构，否则标记不可逆.
-// 重建的只是结构，被删除的数据不会恢复——生成的文件里必须写明这一点.
-func dropColumnDown(cmd *cobra.Command, tableName, columnName string) (string, error) {
-	if typ, _ := cmd.Flags().GetString("type"); strings.TrimSpace(typ) == "" {
-		if err := rejectFlags(cmd.Flags(), "drop_column_* without --type", "not-null", "default", "comment", "after"); err != nil {
-			return "", err
+func (spec indexSpec) source(tableName string, defined bool) string {
+	fields := fmt.Sprintf("Table: %q, Name: %q", tableName, spec.Name)
+	if defined {
+		columns := make([]string, len(spec.Columns))
+		for i, column := range spec.Columns {
+			columns[i] = strconv.Quote(column)
 		}
-		return "", nil
-	}
-	sql, _, err := addColumnSQL(cmd, tableName, columnName)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf(`		// 重建的只是列结构，本迁移删除的数据不会恢复。
-		if db.Migrator().HasColumn(%q, %q) {
-			return nil
+		fields += ", Columns: []string{" + strings.Join(columns, ", ") + "}"
+		if spec.Unique {
+			fields += ", Unique: true"
 		}
-		return db.Exec(%s).Error
-`, tableName, columnName, strconv.Quote(sql)), nil
-}
-
-func indexMatchCall(spec indexSpec, tableName string) string {
-	columns := make([]string, len(spec.Columns))
-	for i, column := range spec.Columns {
-		columns[i] = strconv.Quote(column)
 	}
-	return fmt.Sprintf("migration.MySQLIndexMatches(db, %q, %q, %t, %s)",
-		tableName, spec.Name, spec.Unique, strings.Join(columns, ", "))
-}
-
-func dropIndexGuard(spec indexSpec, tableName string) string {
-	if !spec.ColumnsGiven {
-		return fmt.Sprintf("\t\texists := db.Migrator().HasIndex(%q, %q)\n", tableName, spec.Name)
-	}
-	return fmt.Sprintf(`		exists, err := %s
-		if err != nil {
-			return err
-		}
-`, indexMatchCall(spec, tableName))
-}
-
-// dropIndexDown 重建定义明确的索引，或留空以注册为不可逆。
-func dropIndexDown(spec indexSpec, tableName string) string {
-	if !spec.ColumnsGiven {
-		return ""
-	}
-	return fmt.Sprintf(`%s		if exists {
-			return nil
-		}
-		return db.Exec(%s).Error
-`, dropIndexGuard(spec, tableName), strconv.Quote(spec.AddSQL))
+	return "migration.MySQLIndex{" + fields + "}"
 }
 
 // rejectFlags 拒绝与当前迁移形态无关的 flag：写了却被静默忽略比报错危险.
@@ -285,85 +229,51 @@ func rejectFlags(flags *pflag.FlagSet, kind string, names ...string) error {
 	return nil
 }
 
-// columnDefinition 由 --type/--not-null/--default/--comment 拼出列定义片段.
-// 未给出 --type 时返回 TODO 占位与提示注释（lint 会拦截未补全的迁移）；
-// 修饰参数必须与 --type 同时给出，否则它们会被静默忽略.
-func columnDefinition(flags *pflag.FlagSet) (definition, todo string, err error) {
+// columnSpecSource 将列选项写成 Go 结构体字面量。缺少类型时标记为待补全。
+func columnSpecSource(flags *pflag.FlagSet, tableName, columnName string) (string, bool, error) {
 	typ, _ := flags.GetString("type")
 	notNull, _ := flags.GetBool("not-null")
 	def, _ := flags.GetString("default")
 	comment, _ := flags.GetString("comment")
+	after, _ := flags.GetString("after")
 
-	if typ = strings.TrimSpace(typ); typ == "" {
-		if notNull || flags.Changed("default") || comment != "" {
-			return "", "", errors.New("--not-null, --default and --comment require --type")
-		}
-		return "/* TODO: 列定义 */", columnTodo, nil
+	typ = strings.TrimSpace(typ)
+	if typ == "" && (notNull || flags.Changed("default") || comment != "") {
+		return "", false, errors.New("--not-null, --default and --comment require --type")
 	}
-
-	definition = typ
+	fields := fmt.Sprintf("Table: %q, Name: %q", tableName, columnName)
+	if typ != "" {
+		fields += fmt.Sprintf(", Type: %q", typ)
+	}
 	if notNull {
-		definition += " NOT NULL"
+		fields += ", NotNull: true"
 	}
 	if flags.Changed("default") {
-		definition += " DEFAULT " + def
+		fields += fmt.Sprintf(", Default: new(%q)", def)
 	}
 	if comment != "" {
-		definition += " COMMENT '" + strings.ReplaceAll(comment, "'", "''") + "'"
+		fields += fmt.Sprintf(", Comment: %q", comment)
 	}
-	return definition, "", nil
-}
-
-// addColumnSQL 拼出 ADD COLUMN 语句；--after 追加 MySQL 的列定位子句.
-func addColumnSQL(cmd *cobra.Command, tableName, columnName string) (sql, todo string, err error) {
-	flags := cmd.Flags()
-	if err = rejectFlags(flags, "add_<column>_*", "unique", "index-name", "columns"); err != nil {
-		return "", "", err
-	}
-	definition, todo, err := columnDefinition(flags)
-	if err != nil {
-		return "", "", err
-	}
-
-	sql = "ALTER TABLE `" + tableName + "` ADD COLUMN `" + columnName + "` " + definition
-	if after, _ := flags.GetString("after"); after != "" {
+	if after != "" {
 		if err := validateIdentifier("column name", after); err != nil {
-			return "", "", err
+			return "", false, err
 		}
-		sql += " AFTER `" + after + "`"
+		fields += fmt.Sprintf(", After: %q", after)
 	}
-	return sql + onlineDDLClause, todo, nil
+	return "migration.MySQLColumn{" + fields + "}", typ != "", nil
 }
 
-// modifyColumnSQL 拼出 MODIFY COLUMN 语句（整体替换列定义），带在线 DDL 策略.
-func modifyColumnSQL(cmd *cobra.Command, tableName, columnName string) (sql, todo string, err error) {
-	flags := cmd.Flags()
-	if err = rejectFlags(flags, "modify_*", "unique", "index-name", "columns", "after"); err != nil {
-		return "", "", err
-	}
-	definition, todo, err := columnDefinition(flags)
-	if err != nil {
-		return "", "", err
-	}
-	// 不预填在线 DDL 策略：MODIFY COLUMN 改类型时 ALGORITHM=INPLACE 多数不被支持
-	// （缩短长度、跨类型转换都要求 COPY），预填会让生成的 SQL 直接报错.
-	// 策略由使用者按实际变更决定，migrate lint 的 missing_online_ddl 会提醒.
-	return fmt.Sprintf("ALTER TABLE `%s` MODIFY COLUMN `%s` %s",
-		tableName, columnName, definition), todo, nil
-}
-
-// dropColumnSQL 拼出 DROP COLUMN 语句.
-func dropColumnSQL(tableName, columnName string) string {
-	return fmt.Sprintf("ALTER TABLE `%s` DROP COLUMN `%s`%s", tableName, columnName, onlineDDLClause)
-}
-
-// dropRegistration 声明不可逆迁移，或注册调用方提供的反向定义。
-func dropRegistration(fileName, object, down string) string {
-	if down == "" {
-		return fmt.Sprintf("\tmigration.AddIrreversible(%q, up, %q)", fileName,
+// dropRegistration 按定义是否完整注册删除及恢复操作。
+func dropRegistration(fileName, object, recreate string, reversible bool) string {
+	if !reversible {
+		return fmt.Sprintf("\tmigration.AddIrreversible(%q, %s.Drop, %q)", fileName, object,
 			fmt.Sprintf("fill in the %s recreation for %s manually", object, fileName))
 	}
-	return fmt.Sprintf("\tdown := func(db *gorm.DB) error {\n%s\t}\n\n\tmigration.Add(%q, up, down)", down, fileName)
+	comment := ""
+	if object == "column" {
+		comment = "\t// 反向迁移只重建列结构，已删除的数据无法恢复。\n"
+	}
+	return comment + fmt.Sprintf("\tmigration.Add(%q, %s.Drop, %s.%s)", fileName, object, object, recreate)
 }
 
 type migrationName struct {

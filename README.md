@@ -9,6 +9,8 @@
 > ```bash
 > go get github.com/gtkit/migrate/v2@latest
 > ```
+>
+> 当前项目的迁移规范要求使用 Go 结构体，正式构建发现原生 SQL 时必须失败。[v2 迁移文件编写与构建](./v2/README.md#迁移文件编写与构建)
 
 ## 特性
 
@@ -89,6 +91,8 @@ migrate.Setup(db,
 ```
 
 ### 3. 创建迁移文件
+
+以下命令记录 v1 的兼容行为。新迁移应遵循 v2 的结构体与构建检查规范。[v2 用法](./v2/README.md#迁移文件编写与构建)
 
 ```bash
 # 创建表

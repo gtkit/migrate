@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gtkit/migrate/v2/internal/migrationcheck"
 	makecmd "github.com/gtkit/migrate/v2/make"
 	"github.com/gtkit/migrate/v2/migration"
 	"github.com/spf13/cobra"
@@ -425,20 +426,22 @@ func TestGeneratedMigrationsPassLint(t *testing.T) {
 		{name: "add column", args: []string{"migration", "add_email_to_widgets_table", "--type", "VARCHAR(128)", "--not-null", "--default", "''", "--comment", "邮箱"}},
 		{name: "add index", args: []string{"migration", "add_index_email_to_widgets_table"}},
 		{name: "add unique composite index", args: []string{"migration", "add_index_email_status_to_widgets_table", "--unique", "--columns", "email,status"}},
-		// 改列与 update 是待补全骨架：TODO 未填是 error，缺在线 DDL 策略是 warning——
-		// 两者都刻意保留，策略只能由使用者按实际变更决定。
-		{name: "modify column", args: []string{"migration", "modify_email_of_widgets_table", "--type", "VARCHAR(255)"}, wantCodes: []string{"unfilled_placeholder", "missing_online_ddl"}},
+		// 改列的旧定义和 update 的正反向变更需要补全。
+		{name: "modify column", args: []string{"migration", "modify_email_of_widgets_table", "--type", "VARCHAR(255)"}, wantCodes: []string{"unfilled_placeholder"}},
 		{name: "drop column reversible", args: []string{"migration", "drop_column_email_from_widgets_table", "--type", "VARCHAR(128)"}},
 		{name: "drop index reversible", args: []string{"migration", "drop_index_email_from_widgets_table", "--columns", "email"}},
 		{name: "drop column irreversible", args: []string{"migration", "drop_column_email_from_widgets_table"}, wantCodes: []string{"irreversible_migration"}},
 		{name: "drop index irreversible", args: []string{"migration", "drop_index_email_from_widgets_table"}, wantCodes: []string{"irreversible_migration"}},
 		{name: "drop table", args: []string{"migration", "drop_widgets_table"}, wantCodes: []string{"irreversible_migration"}},
-		{name: "update", args: []string{"migration", "update_widgets_table"}, wantCodes: []string{"unfilled_placeholder", "missing_online_ddl"}},
+		{name: "update", args: []string{"migration", "update_widgets_table"}, wantCodes: []string{"unfilled_placeholder"}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := generateIntoTempDir(t, tc.args...)
+			if err := migrationcheck.CheckDir(dir); err != nil {
+				t.Fatalf("generated migration violates the build rule: %v", err)
+			}
 
 			names, err := filepath.Glob(filepath.Join(dir, "2*.go"))
 			if err != nil || len(names) != 1 {

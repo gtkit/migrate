@@ -1,4 +1,4 @@
-.PHONY: lint check tag gittag
+.PHONY: lint check tag gittag build check-migrations
 
 LINT_TARGETS ?= ./...
 # BUMP 控制发版号递增级别：patch | minor（本项目永不发 v3，不提供 major）.
@@ -9,6 +9,8 @@ VULNCHECK ?= on
 INTEGRATION ?= on
 # 发版覆盖率门槛（百分比，统计口径含集成测试）.
 COVER_MIN ?= 80
+# 库没有自带业务迁移。目录存在或显式指定时，构建先检查迁移源码。
+MIGRATION_DIR ?= $(wildcard database/migrations)
 
 lint: ## Lint Go code
 	@ echo "▶️ golangci-lint run"
@@ -20,7 +22,13 @@ check: ## Check vulnerabilities
 	govulncheck ./...
 	gosec ./...
 
-tag: ## Bump version (BUMP=patch|minor) and push tag
+check-migrations: ## 检查迁移源码中的原生 SQL
+	@if [ -n "$(MIGRATION_DIR)" ]; then GOWORK=off go run ./cmd/migratecheck -dir "$(MIGRATION_DIR)"; fi
+
+build: check-migrations ## 先检查迁移源码，再构建 Go 包
+	GOWORK=off go build ./...
+
+tag: check-migrations ## 提升版本（BUMP=patch|minor）并推送标签
 	@set -e; \
 	case "$(BUMP)" in \
 		patch|minor) ;; \

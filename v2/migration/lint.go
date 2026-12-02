@@ -296,7 +296,7 @@ func lintFileContent(file diskMigrationFile, checkOnlineDDL bool) []LintIssue {
 			Severity: LintSeverityError,
 			Code:     "automigrate_used",
 			Name:     file.Name,
-			Message:  "migration uses AutoMigrate; use explicit, self-contained SQL instead",
+			Message:  "migration uses AutoMigrate; use explicit migration methods with self-contained Go structs",
 		})
 	}
 
