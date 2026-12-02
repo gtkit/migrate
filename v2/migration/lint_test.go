@@ -9,14 +9,6 @@ import (
 	"gorm.io/gorm"
 )
 
-// newMySQLLintMigrator 构造 dbType 视为 MySQL 的 Migrator，
-// 用于测试 MySQL 专属的在线 DDL lint 规则（SQLite 测试库下该规则默认跳过）.
-func newMySQLLintMigrator(dir string, db *gorm.DB, registry *Registry) *Migrator {
-	m := NewMigrator(dir, db, WithRegistry(registry))
-	m.dbType = DBTypeMySQL
-	return m
-}
-
 func TestMigratorLintRejectsLinkedMigration(t *testing.T) {
 	t.Parallel()
 	dir, outside := t.TempDir(), t.TempDir()
@@ -92,7 +84,7 @@ func TestMigratorLintDetectsDuplicateTimestamps(t *testing.T) {
 }
 
 func TestMigratorLintDetectsContentIssues(t *testing.T) {
-	db := openExecTestDB(t, t.Name())
+	db := openOfflineMySQLDialect(t)
 
 	dir := t.TempDir()
 	todoFile := "2026_03_24_120000_add_email_to_users_table"
@@ -112,7 +104,7 @@ func TestMigratorLintDetectsContentIssues(t *testing.T) {
 	registry.Add(autoFile, noop, noop)
 	registry.Add(importFile, noop, noop)
 
-	report, err := newMySQLLintMigrator(dir, db, registry).Lint(t.Context(), LintOptions{SkipDatabase: true})
+	report, err := NewMigrator(dir, db, WithRegistry(registry)).Lint(t.Context(), LintOptions{SkipDatabase: true})
 	if err != nil {
 		t.Fatalf("lint: %v", err)
 	}
@@ -185,7 +177,7 @@ func TestMigratorLintOnlineDDLDetection(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			db := openExecTestDB(t, t.Name())
+			db := openOfflineMySQLDialect(t)
 			dir := t.TempDir()
 			file := "2026_03_24_120000_add_a_to_users_table"
 			writeMigrationFile(t, dir, file, tc.content)
@@ -194,7 +186,7 @@ func TestMigratorLintOnlineDDLDetection(t *testing.T) {
 			noop := func(*gorm.DB) error { return nil }
 			registry.Add(file, noop, noop)
 
-			report, err := newMySQLLintMigrator(dir, db, registry).Lint(t.Context(), LintOptions{SkipDatabase: true})
+			report, err := NewMigrator(dir, db, WithRegistry(registry)).Lint(t.Context(), LintOptions{SkipDatabase: true})
 			if err != nil {
 				t.Fatalf("lint: %v", err)
 			}
@@ -232,7 +224,7 @@ func TestMigratorLintDetectsDuplicateRegistration(t *testing.T) {
 }
 
 func TestMigratorLintOnlineDDLMatchesRealClauses(t *testing.T) {
-	db := openExecTestDB(t, t.Name())
+	db := openOfflineMySQLDialect(t)
 	dir := t.TempDir()
 
 	// 这些都缺真实在线 DDL 子句，应报 missing_online_ddl.
@@ -253,7 +245,7 @@ func TestMigratorLintOnlineDDLMatchesRealClauses(t *testing.T) {
 	writeMigrationFile(t, dir, realName, "package migrations\n\nfunc up() { _ = \"ALTER TABLE users ADD COLUMN y INT, ALGORITHM=INPLACE, LOCK=NONE\" }\n")
 	registry.Add(realName, noop, noop)
 
-	report, err := newMySQLLintMigrator(dir, db, registry).Lint(t.Context(), LintOptions{SkipDatabase: true})
+	report, err := NewMigrator(dir, db, WithRegistry(registry)).Lint(t.Context(), LintOptions{SkipDatabase: true})
 	if err != nil {
 		t.Fatalf("lint: %v", err)
 	}

@@ -119,6 +119,8 @@ func (m *Migrator) Lint(ctx context.Context, opts LintOptions) (LintReport, erro
 		registryMap[file.FileName] = file
 	}
 
+	// ALGORITHM/LOCK 在线 DDL 子句仅适用于 MySQL。
+	isMySQL := DetectDBType(m.db) == DBTypeMySQL
 	for _, file := range diskFiles {
 		if _, ok := registryMap[file.Name]; !ok {
 			report.Issues = append(report.Issues, LintIssue{
@@ -136,8 +138,7 @@ func (m *Migrator) Lint(ctx context.Context, opts LintOptions) (LintReport, erro
 				Message:  "migration declares manual down logic is required",
 			})
 		}
-		// ALGORITHM/LOCK 在线 DDL 子句是 MySQL 专属语法，其他方言不适用、不检查.
-		report.Issues = append(report.Issues, lintFileContent(file, m.dbType == DBTypeMySQL)...)
+		report.Issues = append(report.Issues, lintFileContent(file, isMySQL)...)
 	}
 
 	for _, file := range registryFiles {

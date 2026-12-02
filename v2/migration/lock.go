@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"time"
-
-	"gorm.io/gorm"
 )
 
 // defaultLockTimeout 是获取迁移锁的默认最长等待时间.
@@ -17,31 +15,8 @@ const defaultLockTimeout = 10 * time.Second
 // lockReleaseTimeout 是释放锁时独立上下文的超时（与业务上下文无关，保证取消后仍能释放）.
 const lockReleaseTimeout = 10 * time.Second
 
-// migrationLock 迁移锁接口.
-type migrationLock interface {
-	// Acquire 获取锁，返回释放函数.
-	Acquire(ctx context.Context) (release func(), err error)
-}
-
 // mysqlLockNameMax 是 MySQL GET_LOCK 锁名的长度上限（MySQL 5.7+ 强制，超长直接报错）.
 const mysqlLockNameMax = 64
-
-// newLock 根据数据库类型创建对应的迁移锁.
-// lockName 为空表示使用默认：MySQL 按"库名 + 账本表名"在首次获取时派生
-// （GET_LOCK 命名空间是整个实例全局的，固定锁名会让同实例不同库互相等锁）.
-// timeout 为获取锁的最长等待时间，<=0 时回退到 defaultLockTimeout.
-func newLock(db *gorm.DB, dbType DBType, lockName, tableName string, timeout time.Duration) migrationLock {
-	if timeout <= 0 {
-		timeout = defaultLockTimeout
-	}
-	switch dbType {
-	case DBTypeMySQL:
-		return &mysqlLock{db: db, lockName: lockName, tableName: tableName, timeout: timeout}
-	default:
-		// SQLite 使用空锁（单进程场景可接受）
-		return &noopLock{}
-	}
-}
 
 // deriveMySQLLockName 由数据库名与账本表名稳定派生 MySQL 锁名.
 // 超过 64 字符时截断并追加 FNV-64a 哈希后缀，保证稳定且不同输入不碰撞.
@@ -56,36 +31,18 @@ func deriveMySQLLockName(dbName, tableName string) string {
 	return name[:mysqlLockNameMax-len(suffix)] + suffix
 }
 
-// mysqlLock 使用 MySQL GET_LOCK 实现的迁移锁.
-// 重要：GET_LOCK 绑定到连接，必须使用同一个连接获取和释放.
-type mysqlLock struct {
-	db        *gorm.DB
-	lockName  string // 空表示按库名与 tableName 派生
-	tableName string
-	timeout   time.Duration
-}
-
-func (l *mysqlLock) Acquire(ctx context.Context) (func(), error) {
-	_, release, err := l.acquireConn(ctx)
-	return release, err
-}
-
-func (l *mysqlLock) acquireConn(ctx context.Context) (*sql.Conn, func(), error) {
+// acquireMySQLLock 在专属连接上获取和释放会话锁。锁名为空时按库名和账本表名派生。
+func acquireMySQLLock(ctx context.Context, pool *sql.DB, lockName, tableName string, timeout time.Duration) (*sql.Conn, func(), error) {
 	// GET_LOCK 的超时参数以秒为单位，至少为 1 秒.
-	timeoutSec := max(1, int(l.timeout.Seconds()))
+	timeoutSec := max(1, int(timeout.Seconds()))
 
 	// 用专属 *sql.Conn 获取锁：GET_LOCK 是会话锁，获取与释放必须在同一连接上，
 	// 且不能用绑业务 ctx 的事务（取消后无法可靠释放）.
-	sqlDB, err := l.db.DB()
-	if err != nil {
-		return nil, nil, fmt.Errorf("get sql.DB for lock: %w", err)
-	}
-	conn, err := sqlDB.Conn(ctx)
+	conn, err := pool.Conn(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reserve lock connection: %w", err)
 	}
 
-	lockName := l.lockName
 	if lockName == "" {
 		var dbName sql.NullString
 		if err := conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&dbName); err != nil {
@@ -93,7 +50,7 @@ func (l *mysqlLock) acquireConn(ctx context.Context) (*sql.Conn, func(), error) 
 			_ = conn.Close()
 			return nil, nil, fmt.Errorf("resolve database name for lock: %w", err)
 		}
-		lockName = deriveMySQLLockName(dbName.String, l.tableName)
+		lockName = deriveMySQLLockName(dbName.String, tableName)
 	}
 
 	var result sql.NullInt64
@@ -130,11 +87,4 @@ func (l *mysqlLock) acquireConn(ctx context.Context) (*sql.Conn, func(), error) 
 // 而非归还连接池.用于锁状态或会话状态不确定的场景（未确认的锁随会话结束而释放）.
 func markBadConn(conn *sql.Conn) {
 	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-}
-
-// noopLock 空锁实现，用于 SQLite.
-type noopLock struct{}
-
-func (l *noopLock) Acquire(_ context.Context) (func(), error) {
-	return func() {}, nil
 }

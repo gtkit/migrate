@@ -60,24 +60,9 @@ func TestMigratorRejectsUnsupportedDialect(t *testing.T) {
 	}
 }
 
-// TestNewLockSelectsImplementation 验证按方言选择锁实现与超时回退.
-func TestNewLockSelectsImplementation(t *testing.T) {
-	if _, ok := newLock(nil, DBTypeMySQL, "lk", "migrations", time.Second).(*mysqlLock); !ok {
-		t.Fatalf("mysql should use mysqlLock")
-	}
-	if _, ok := newLock(nil, DBTypeSQLite, "lk", "migrations", time.Second).(*noopLock); !ok {
-		t.Fatalf("sqlite should use noopLock")
-	}
-
-	ml, ok := newLock(nil, DBTypeMySQL, "lk", "migrations", 0).(*mysqlLock)
-	if !ok || ml.timeout != defaultLockTimeout {
-		t.Fatalf("non-positive timeout should fall back to default, got %+v", ml)
-	}
-}
-
 // TestLockOptionsApplied 验证 WithLockName/WithLockTimeout 的应用与空值忽略.
 func TestLockOptionsApplied(t *testing.T) {
-	db := openExecTestDB(t, "lock_options")
+	db := openOfflineMySQLDialect(t)
 	m := NewMigrator(t.TempDir(), db, WithLockName("custom_lock"), WithLockTimeout(3*time.Second))
 	if m.lockName != "custom_lock" || m.lockTimeout != 3*time.Second {
 		t.Fatalf("lock options not applied: %q %v", m.lockName, m.lockTimeout)

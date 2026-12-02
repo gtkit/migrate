@@ -17,7 +17,8 @@ func (m *Migrator) readLedger(ctx context.Context) ([]Migration, error) {
 		return nil, errDBRequired
 	}
 
-	if m.dbType == DBTypeSQLite {
+	dbType := DetectDBType(m.db)
+	if dbType == DBTypeSQLite {
 		var exists bool
 		if err := m.db.WithContext(ctx).
 			Raw("SELECT EXISTS (SELECT 1 FROM main.sqlite_master WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view'))", m.tableName).
@@ -31,7 +32,7 @@ func (m *Migrator) readLedger(ctx context.Context) ([]Migration, error) {
 
 	var records []Migration
 	if err := m.records(ctx).Select("id", "migration", "batch", "created_at").Find(&records).Error; err != nil {
-		if missingLedger(m.dbType, err) {
+		if missingLedger(dbType, err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("read migration ledger %s: %w", m.tableName, err)

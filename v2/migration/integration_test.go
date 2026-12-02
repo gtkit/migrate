@@ -393,14 +393,14 @@ func TestMigratorMySQLLockContention(t *testing.T) {
 	mB := NewMigrator(t.TempDir(), dbB, WithRegistry(NewRegistry()),
 		WithLockName(lockName), WithLockTimeout(2*time.Second))
 
-	release, err := mA.lock.Acquire(t.Context())
+	_, release, err := mA.acquireExecution(t.Context())
 	if err != nil {
 		t.Fatalf("A acquire lock: %v", err)
 	}
 
 	// B 在 A 持锁期间获取同名锁：应在超时后失败.
 	start := time.Now()
-	if _, err := mB.lock.Acquire(t.Context()); err == nil {
+	if _, _, err := mB.acquireExecution(t.Context()); err == nil {
 		t.Fatalf("B should fail to acquire a lock held by A")
 	}
 	if waited := time.Since(start); waited < time.Second {
@@ -409,7 +409,7 @@ func TestMigratorMySQLLockContention(t *testing.T) {
 
 	// A 释放后 B 应能获取.
 	release()
-	relB, err := mB.lock.Acquire(t.Context())
+	_, relB, err := mB.acquireExecution(t.Context())
 	if err != nil {
 		t.Fatalf("B acquire after release: %v", err)
 	}
@@ -428,7 +428,7 @@ func TestMigratorMySQLLockReleasedAfterContextCancel(t *testing.T) {
 		WithLockName(lockName), WithLockTimeout(2*time.Second))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	release, err := mA.lock.Acquire(ctx)
+	_, release, err := mA.acquireExecution(ctx)
 	if err != nil {
 		t.Fatalf("A acquire: %v", err)
 	}
@@ -438,7 +438,7 @@ func TestMigratorMySQLLockReleasedAfterContextCancel(t *testing.T) {
 	release()
 
 	// A 的锁应已可靠释放，B 立即可获取.
-	relB, err := mB.lock.Acquire(t.Context())
+	_, relB, err := mB.acquireExecution(t.Context())
 	if err != nil {
 		t.Fatalf("B should acquire the lock after A released it post-cancel: %v", err)
 	}
@@ -606,7 +606,7 @@ func TestMigratorMySQLDerivedLockName(t *testing.T) {
 	expected := deriveMySQLLockName(CurrentDatabase(db), defaultTableName)
 
 	m := NewMigrator(t.TempDir(), db, WithRegistry(NewRegistry()), WithLogger(&NopLogger{}))
-	release, err := m.lock.Acquire(t.Context())
+	_, release, err := m.acquireExecution(t.Context())
 	if err != nil {
 		t.Fatalf("acquire derived lock: %v", err)
 	}
@@ -620,14 +620,14 @@ func TestMigratorMySQLDerivedLockName(t *testing.T) {
 
 	other := NewMigrator(t.TempDir(), db, WithRegistry(NewRegistry()), WithLogger(&NopLogger{}),
 		WithMigrationsTable("svc2_migrations"), WithLockTimeout(2*time.Second))
-	releaseOther, err := other.lock.Acquire(t.Context())
+	_, releaseOther, err := other.acquireExecution(t.Context())
 	if err != nil {
 		t.Fatalf("a different ledger table must derive a different lock and not block: %v", err)
 	}
 	releaseOther()
 
 	same := NewMigrator(t.TempDir(), db, WithRegistry(NewRegistry()), WithLogger(&NopLogger{}), WithLockTimeout(time.Second))
-	if _, err := same.lock.Acquire(t.Context()); !errors.Is(err, ErrLockNotAcquired) {
+	if _, _, err := same.acquireExecution(t.Context()); !errors.Is(err, ErrLockNotAcquired) {
 		t.Fatalf("same ledger table must wait and fail with ErrLockNotAcquired, got %v", err)
 	}
 

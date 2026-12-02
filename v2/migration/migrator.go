@@ -22,10 +22,8 @@ type Migrator struct {
 	Folder        string
 	DB            *gorm.DB
 	folder        string    // 迁移目录唯一真实来源
-	db            *gorm.DB  // 数据库唯一真实来源，与 dbType、lock 构造期绑定
+	db            *gorm.DB  // 构造时指定的数据库，供锁、账本和迁移使用
 	executionConn *sql.Conn // 只在持有 MySQL 会话锁的本次调用副本中设置
-	dbType        DBType
-	lock          migrationLock
 	lockName      string
 	lockTimeout   time.Duration
 	tableName     string
@@ -152,7 +150,6 @@ func NewMigrator(folder string, db *gorm.DB, opts ...MigratorOption) *Migrator {
 		DB:          db,
 		folder:      folder,
 		db:          db,
-		dbType:      dbType,
 		lockTimeout: defaultLockTimeout,
 		tableName:   defaultTableName,
 		registry:    defaultRegistry,
@@ -172,9 +169,6 @@ func NewMigrator(folder string, db *gorm.DB, opts ...MigratorOption) *Migrator {
 	if m.configErr == nil && dbType == DBTypeMySQL && len(m.lockName) > mysqlLockNameMax {
 		m.configErr = fmt.Errorf("invalid lock name %q: %d chars exceeds the MySQL GET_LOCK limit of %d", m.lockName, len(m.lockName), mysqlLockNameMax)
 	}
-
-	// 所有选项应用完成后再构建锁，避免 WithLockName 与 WithLockTimeout 的顺序依赖.
-	m.lock = newLock(db, dbType, m.lockName, m.tableName, m.lockTimeout)
 
 	return m
 }
@@ -594,52 +588,39 @@ func (m *Migrator) executionDB(ctx context.Context) *gorm.DB {
 }
 
 func (m *Migrator) acquireExecution(ctx context.Context) (*Migrator, func(), error) {
-	if err := m.ensureConcurrentConns(); err != nil {
-		return nil, nil, err
-	}
-	// 调用方已提供事务时，继续使用该事务，避免把迁移移到事务之外。
-	lock, mysql := m.lock.(*mysqlLock)
-	var callerTransaction bool
-	if m.db.Statement != nil {
-		_, callerTransaction = m.db.Statement.ConnPool.(gorm.TxCommitter)
-	}
-	if mysql && !callerTransaction {
-		conn, release, err := lock.acquireConn(ctx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("acquire migration lock: %w", err)
-		}
-		execution := *m
-		execution.executionConn = conn
-		return &execution, release, nil
-	}
-	release, err := m.lock.Acquire(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("acquire migration lock: %w", err)
-	}
-	return m, release, nil
-}
-
-// ensureConcurrentConns 确保连接池允许并发连接.
-// 持锁命令需要一条连接持有迁移锁、另一条执行实际操作；
-// MySQL 的锁绑定在专属连接上，连接池上限为 1 时会一直死等到超时，此处提前快速拒绝.
-// SQLite 使用 noopLock（不占用连接），无此约束.
-func (m *Migrator) ensureConcurrentConns() error {
 	if m.db == nil {
-		return errDBRequired
+		return nil, nil, errDBRequired
 	}
-	if m.dbType == DBTypeSQLite {
-		return nil
+	switch dbType := DetectDBType(m.db); dbType {
+	case DBTypeSQLite:
+		return m, func() {}, nil
+	case DBTypeMySQL:
+	default:
+		return nil, nil, fmt.Errorf("unsupported database type: %q", dbType)
 	}
-	sqlDB, err := m.db.DB()
+	pool, err := m.db.DB()
 	if err != nil {
-		return fmt.Errorf("get sql.DB: %w", err)
+		return nil, nil, fmt.Errorf("get sql.DB: %w", err)
 	}
-	if sqlDB.Stats().MaxOpenConnections == 1 {
-		return fmt.Errorf(
+	// Fresh 和旧回调可能在持锁期间还需要从原连接池取得连接。
+	if pool.Stats().MaxOpenConnections == 1 {
+		return nil, nil, fmt.Errorf(
 			"this command needs at least 2 connections (one holds the migration lock while the other runs the migration); increase SetMaxOpenConns",
 		)
 	}
-	return nil
+	conn, release, err := acquireMySQLLock(ctx, pool, m.lockName, m.tableName, m.lockTimeout)
+	if err != nil {
+		return nil, nil, fmt.Errorf("acquire migration lock: %w", err)
+	}
+	// 调用方已提供事务时，继续在该事务上执行。
+	if m.db.Statement != nil {
+		if _, ok := m.db.Statement.ConnPool.(gorm.TxCommitter); ok {
+			return m, release, nil
+		}
+	}
+	execution := *m
+	execution.executionConn = conn
+	return &execution, release, nil
 }
 
 // upWithoutLock 执行所有未迁移的文件（不获取锁，调用方需已持锁）.

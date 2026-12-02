@@ -1349,6 +1349,15 @@ func openOfflineMySQLDialect(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open offline mysql dialect: %v", err)
 	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatalf("get offline mysql pool: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close offline mysql pool: %v", err)
+		}
+	})
 	return db
 }
 
