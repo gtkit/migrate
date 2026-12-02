@@ -205,10 +205,7 @@ func resolveDDLTargets(db *gorm.DB, models []any, names []string, all bool) ([]d
 // buildDDLTargets 解析已注册 model 的 schema；db 为 nil 时用 GORM 默认命名策略
 // （make migration --from-model 不要求数据库连接）.别名重复由查找表天然去重.
 func buildDDLTargets(db *gorm.DB, models []any) ([]ddlTarget, error) {
-	var namer schema.Namer = schema.NamingStrategy{}
-	if db != nil && db.Config != nil && db.NamingStrategy != nil {
-		namer = db.NamingStrategy
-	}
+	namer := modelNamingStrategy(db)
 	cache := &sync.Map{}
 
 	targets := make([]ddlTarget, 0, len(models))

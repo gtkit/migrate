@@ -20,6 +20,7 @@ type {{SnapshotStruct}} struct {
 func ({{SnapshotStruct}}) TableName() string {
 	return "{{TableName}}"
 }
+{{SnapshotTypes}}
 
 func init() {
 	up := func(db *gorm.DB) error {

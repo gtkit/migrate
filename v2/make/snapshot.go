@@ -12,45 +12,52 @@ import (
 	"strconv"
 	"strings"
 
-	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
 )
 
-// defaultSnapshotFields 是 create 模板在未指定 --from-model 时的基础字段与占位.
+// defaultSnapshotFields 是目标模型缺失时使用的基础字段与占位。
 const defaultSnapshotFields = "\tID        int64          `gorm:\"column:id;primaryKey;autoIncrement;comment:主键编码\"`\n" +
 	"\tCreatedAt time.Time      `gorm:\"column:created_at;type:datetime;index;comment:创建时间\"`\n" +
 	"\tUpdatedAt time.Time      `gorm:\"column:updated_at;type:datetime;index;comment:最后更新时间\"`\n" +
 	"\tDeletedAt gorm.DeletedAt `gorm:\"column:deleted_at;type:datetime;index;comment:删除时间\"`\n\n" +
 	"\t// TODO: 在此补全建表字段（可对照初始 model 定义，但不要 import 业务 model）。"
 
-// snapshotSource 是渲染进 create 模板的快照字段与额外 import 行.
+// snapshotSource 保存建表模板所需的字段、导入和同包类型的快照。
 type snapshotSource struct {
-	fields  string
-	imports string
+	fields       string
+	imports      string
+	declarations string
 }
 
-// defaultSnapshot 返回未指定 --from-model 时的默认快照源（仅需 time）.
-func defaultSnapshot() snapshotSource {
-	return snapshotSource{fields: defaultSnapshotFields, imports: "\t\"time\"\n"}
-}
-
-// snapshotFromModel 在已注册的 DDL model 中找到表名为 tableName 的 model，
-// 反射其字段生成快照 struct 的字段源码与 import 行.
-// 跳过未导出和 gorm:"-" 字段，保留 GORM 标签及嵌入字段的配置.
-// model 只在生成时读取，生成后的文件是唯一事实来源.
-func snapshotFromModel(db *gorm.DB, models []any, tableName string) (snapshotSource, error) {
-	targets, err := buildDDLTargets(db, models)
-	if err != nil {
-		return snapshotSource{}, err
-	}
-	known := make([]string, 0, len(targets))
-	for _, target := range targets {
-		if target.TableName == tableName {
-			return renderSnapshot(target.Type)
+// createSnapshot 保留显式 --from-model 的注册语义。普通建表优先读取磁盘上的当前模型。
+// found 为 false 时，调用方才可以为一张新表创建脚手架。
+func createSnapshot(cfg Config, table, name string, strict bool) (snapshotSource, bool, error) {
+	var registered []string
+	if strict && len(cfg.DDLModels) > 0 {
+		targets, err := buildDDLTargets(cfg.DB, cfg.DDLModels)
+		if err != nil {
+			return snapshotSource{}, false, err
 		}
-		known = append(known, target.TableName)
+		for _, target := range targets {
+			if target.TableName == table {
+				snapshot, err := renderSnapshot(target.Type)
+				return snapshot, true, err
+			}
+			registered = append(registered, target.TableName)
+		}
 	}
-	return snapshotSource{}, fmt.Errorf("--from-model: no registered DDL model has table %q (registered: %s); register it with WithDDLModels or name the migration after the model's table", tableName, strings.Join(known, ", "))
+	snapshot, found, err := snapshotFromSource(cfg, table, name)
+	if err != nil || found {
+		return snapshot, found, err
+	}
+	if strict {
+		detail := ""
+		if len(registered) > 0 {
+			detail = " (registered: " + strings.Join(registered, ", ") + ")"
+		}
+		return snapshotSource{}, false, fmt.Errorf("--from-model: no model for table %q in %s%s", table, cfg.ModelDir, detail)
+	}
+	return snapshotSource{fields: defaultSnapshotFields, imports: "\t\"time\"\n"}, false, nil
 }
 
 func renderSnapshot(t reflect.Type) (snapshotSource, error) {
@@ -88,7 +95,7 @@ func renderSnapshot(t reflect.Type) (snapshotSource, error) {
 				}
 				tag := string(f.Tag)
 				if !explicitEmbed {
-					tag = withEmbeddedSetting(tag)
+					tag = addGORMSetting(tag, "embedded")
 				}
 				structType := "struct"
 				if ft.Kind() == reflect.Pointer {
@@ -117,7 +124,13 @@ func renderSnapshot(t reflect.Type) (snapshotSource, error) {
 		return snapshotSource{}, errors.New("--from-model: model has no exported fields")
 	}
 
+	return snapshotSource{fields: strings.Join(fields, "\n"), imports: snapshotImports(imports)}, nil
+}
+
+// snapshotImports 为源码和反射快照生成相同的 import 布局。
+func snapshotImports(imports map[string]string) string {
 	delete(imports, "gorm.io/gorm") // 模板固定 import
+	delete(imports, "github.com/gtkit/migrate/v2/migration")
 	paths := slices.Sorted(maps.Keys(imports))
 	// 标准库与第三方分组，与 gofmt 惯例一致.
 	var std, third strings.Builder
@@ -127,7 +140,7 @@ func renderSnapshot(t reflect.Type) (snapshotSource, error) {
 			b = &std
 		}
 		b.WriteString("\t")
-		if alias := imports[p]; alias != "" {
+		if alias := imports[p]; alias != "" && alias != path.Base(p) {
 			b.WriteString(alias + " ")
 		}
 		b.WriteString(strconv.Quote(p) + "\n")
@@ -139,16 +152,19 @@ func renderSnapshot(t reflect.Type) (snapshotSource, error) {
 		}
 		group += third.String()
 	}
-	return snapshotSource{fields: strings.Join(fields, "\n"), imports: group}, nil
+	return group
 }
 
-// withEmbeddedSetting 为内联的命名字段保留原匿名字段的嵌入语义.
-func withEmbeddedSetting(tag string) string {
+// addGORMSetting 保留原有字段标签，并把快照所需的 GORM 选项显式写入。
+func addGORMSetting(tag, setting string) string {
 	const prefix = `gorm:"`
 	if after, ok := strings.CutPrefix(tag, prefix); ok {
-		return prefix + "embedded;" + after
+		return prefix + setting + ";" + after
 	}
-	return strings.Replace(tag, " "+prefix, " "+prefix+"embedded;", 1)
+	if strings.Contains(tag, " "+prefix) {
+		return strings.Replace(tag, " "+prefix, " "+prefix+setting+";", 1)
+	}
+	return strings.TrimSpace(tag + " gorm:" + strconv.Quote(setting))
 }
 
 // typeString 渲染字段类型源码；reflect 把 []byte 打印为 []uint8，按惯例还原.

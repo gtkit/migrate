@@ -14,7 +14,7 @@
 - `lint` 命令检查 migration 文件、registry 和已执行记录漂移
 - 结构化日志接口，可注入 zap / zerolog 等
 - Lock name 可配置，同一数据库多项目共存不冲突
-- `make migration` 自动生成迁移文件和 model 脚手架；`create --from-model` 从已注册的 GORM model 生成结构快照，`add --type ...` 生成完整的加列 SQL，`add_index_*` 生成带在线 DDL 策略的加索引 SQL
+- `make migration` 按物理表名自动从模型源码生成建表快照，模型缺失时生成迁移和 model/repository 脚手架，`add --type ...` 生成完整的加列 SQL，`add_index_*` 生成带在线 DDL 策略的加索引 SQL
 - `make ddl diff` 可对比当前模型生成的 strict DDL 与已提交 SQL 文件
 - 所有操作返回 `error`，不在库内调用 `os.Exit`
 
@@ -143,7 +143,7 @@ func setupMigrate(db *gorm.DB) {
 |------|--------|------|
 | `WithProjectName` | 从 `go.mod` 解析 | 生成代码里的 module import 前缀；缺省时生成命令从执行目录向上查找 `go.mod` 读取 module path，找不到则报错不落盘 |
 | `WithMigrationDir` | `database/migrations` | migration 文件目录 |
-| `WithModelDir` | `internal/models` | model 生成目录 |
+| `WithModelDir` | `internal/models` | 模型源码查找与脚手架输出目录 |
 | `WithRepositoryDir` | `internal/repository` | repository 生成目录 |
 | `WithDDLDir` | `database/ddl` | DDL SQL 输出目录 |
 | `WithDDLModels` | 空 | 注册可用于 `make ddl` / `make ddl diff` 的模型 |
@@ -158,7 +158,7 @@ func setupMigrate(db *gorm.DB) {
 注意：
 
 - `migrate.Setup(...)` 是必须的；不调用就不能使用 `migrate` 或 `make ddl` 相关命令。
-- `WithDDLModels(...)` 只影响 DDL 生成和 diff，不影响 migration 执行。
+- `WithDDLModels(...)` 为 DDL 生成及 diff 提供已编译的模型，也兼容旧版 `--from-model` 调用。普通建表迁移直接读取模型目录。
 - 命令行里的目录 flag 优先级高于 `Setup` 里的默认配置。
 
 ```go
@@ -228,7 +228,7 @@ myapp make migration add_email_to_users_table --type 'VARCHAR(128)' --not-null -
 # 添加字段并指定位置（MySQL AFTER）；不给 --type 时列定义以 TODO 占位待补全
 myapp make migration add_email_to_users_table --after phone
 
-# 从 WithDDLModels 注册的、表名为 users 的 GORM model 生成结构快照（不生成 model/repository 脚手架）
+# 要求 users 已有模型，找不到时直接报错
 myapp make migration create_users_table --from-model
 
 # 添加索引（默认名 idx_users_email，自带在线 DDL 策略）
@@ -251,8 +251,8 @@ myapp make migration drop_index_email_from_users_table --columns email
 
 | 模式 | 示例 | 生成行为 |
 |------|------|----------|
-| `create_<table>_table` | `create_users_table` | 生成建表 migration（自包含快照 struct，基础字段 + `TODO`），并自动生成 model/repository |
-| `create_<table>_table --from-model` | `create_users_table --from-model` | 从 `WithDDLModels` 中匹配 `users` 的 model 生成快照，保留导出字段、GORM 标签和嵌入前缀。匹配失败时报错且不落盘 |
+| `create_<table>_table` | `create_users_table` | 从模型目录生成字段快照。模型缺失时生成基础字段、`TODO` 及 model/repository 脚手架 |
+| `create_<table>_table --from-model` | `create_users_table --from-model` | 要求已有模型。兼容显式注册的模型，也可直接读取源码。缺失时报错且不生成文件 |
 | `update_<table>_table` | `update_users_table` | 生成 up/down 各一段 raw `ALTER TABLE` 骨架，`TODO` 待补全 |
 | `rename_<old>_to_<new>_table` | `rename_users_to_accounts_table` | 生成两次方向相反的 `RenameTable` 调用，固定旧表名和新表名 |
 | `add_<column>_to_<table>_table` | `add_email_to_users_table` | 生成 **raw SQL** 加列 migration，列类型/约束以 `TODO` 占位待补全 |
@@ -280,7 +280,7 @@ myapp make migration drop_index_email_from_users_table --columns email
 >
 > `--after` 仅对 `add_*` 模式生效，通过在 raw `ALTER TABLE ... ADD COLUMN` 后追加 `AFTER <col>` 实现。注意列的物理顺序在 MySQL 中仅影响展示，不影响功能。
 >
-> `--from-model` 只在生成时读取 model：生成后的迁移文件是唯一事实来源，之后 model 再变化也不会回写它。model 字段若使用了业务包内的自定义类型（如枚举 `models.Status`），快照会原样 import 该包并被 `migrate lint` 判为非自包含，此时把该字段改为基础类型（如 `int8`）即可。无法从迁移包引用的字段类型会在写文件前报错。所有生成的 `.go` 文件都经过 gofmt。
+> 普通建表命令从 `internal/models` 读取模型，目录可用 `WithModelDir` 或 `--model-dir` 覆盖。源码快照保留同包模型及类型的当时定义。模型使用动态表名或依赖自定义数据库类型方法时，生成器会报错。这类模型可使用原有的注册方式加 `--from-model`。
 
 执行后会在 `database/migrations/` 下生成形如 `2026_03_17_120000_create_users_table.go` 的文件。
 
@@ -619,9 +619,9 @@ ddl-diff:               ## 对比 DDL 漂移: make ddl-diff user / make ddl-diff
 
 这一节把从零接入到生产回滚的每一步串起来。所有命令在应用模块根目录执行，`myapp` 代指你的二进制。
 
-#### 7.1 接入：注册 model，让生成器认识你的表
+#### 7.1 在模型目录定义表
 
-结构体是表结构的事实来源。先写 GORM model，再把它交给 `WithDDLModels`，`create --from-model` 与 `make ddl` 都从这里读取：
+在默认目录定义 GORM model 后，普通建表命令即可读取它。生成迁移只需挂载命令。以下应用也配置了执行迁移所需的数据库。
 
 ```go
 // internal/models/user.go
@@ -656,6 +656,7 @@ import (
     "os"
     "os/signal"
     "syscall"
+    "time"
 
     "github.com/gtkit/migrate/v2"
     "github.com/gtkit/migrate/v2/command"
@@ -663,7 +664,6 @@ import (
     "gorm.io/driver/mysql"
     "gorm.io/gorm"
 
-    "myproject/internal/models"
     _ "myproject/database/migrations" // 副作用导入：迁移文件在 init() 里注册进 registry
 )
 
@@ -674,7 +674,6 @@ func main() {
     }
 
     if err := migrate.Setup(db,
-        migrate.WithDDLModels(&models.User{}), // create --from-model 与 make ddl 的 model 来源
         migrate.WithTimeout(30*time.Minute),    // 覆盖整条命令：等锁 + 每条迁移的 DDL + 账本写入
         migrate.WithLockTimeout(60*time.Second),
     ); err != nil {
@@ -695,13 +694,13 @@ func main() {
 
 `WithProjectName` 可以省略，生成命令会从执行目录向上查找普通的 `go.mod` 文件，并读取 module path 作为 import 前缀。找不到可用文件且未配置项目名时，生成命令会在写文件前报错。使用符号链接管理 `go.mod` 的项目可以显式设置 `WithProjectName`。
 
-#### 7.2 新建一张表：`create --from-model`
+#### 7.2 从已有模型生成建表迁移
 
 ```bash
-myapp make migration create_users_table --from-model
+myapp make migration create_users_table
 ```
 
-生成器在 `WithDDLModels` 里找表名为 `users` 的 model，反射它的字段生成快照 struct，写出 `database/migrations/2026_09_20_120000_create_users_table.go`：
+生成器按物理表名 `users` 找到模型，使用当前 UTC 时间命名迁移，例如 `database/migrations/2026_09_20_120000_create_users_table.go`。
 
 ```go
 package migrations
@@ -736,6 +735,10 @@ func (UserV20260920120000) TableName() string {
 
 func init() {
 	up := func(db *gorm.DB) error {
+		exists, err := migration.MySQLTableMatches(db, "users", &UserV20260920120000{})
+		if err != nil || exists {
+			return err
+		}
 		return db.Migrator().CreateTable(&UserV20260920120000{})
 	}
 
@@ -750,15 +753,16 @@ func init() {
 要点：
 
 - 快照 struct 是 model **此刻**的复制品，之后 model 再改也不会回写这个文件。表结构变更一律新建迁移。
-- 快照复制导出字段及其标签，跳过 `gorm:"-"`。没有 GORM 标签的普通匿名嵌入会展开。带 `embedded` 或 `embeddedPrefix` 等标签的内嵌结构会内联到快照，保留嵌入选项。时间类型和实现了 `driver.Valuer` 的匿名字段按单列保留。
-- 迁移名里的 `<table>` 必须与 model 的实际表名一致（`TableName()` 或命名策略得出的），否则报错并列出已注册的表名，不落盘。
-- model 字段若用了业务包内的自定义类型（如 `models.Status` 枚举），快照会 import 该包，`migrate lint` 会以 `non_self_contained` 报 error。把该字段改为底层基础类型（如 `int8`）即可。
-- 不带 `--from-model` 时生成基础字段 + `TODO` 占位，并同时生成 model/repository 脚手架，适合从零开始一个新实体。
+- 快照复制导出字段及其标签，保留嵌入字段的列前缀，跳过 `gorm:"-"`。同包的普通枚举、公共字段及关联模型随本次迁移固定，外部包的字段类型保留对应导入。
+- 物理表名取自返回字符串字面量或本包字符串常量的 `TableName()`，省略该方法时使用 GORM 命名策略。只读取当前模型目录中符合构建条件的 Go 源文件，文件名可以任意指定。跨包嵌入可能提供表名而无法静态确认时，可在模型上显式定义 `TableName()`。
+- 普通模式仅在确认模型缺失时生成 model/repository 和带 `TODO` 的迁移。加上 `--from-model` 可以要求模型必须存在。表名冲突或源码无法解析时会在写文件前报错。
+- 同包关联保留 GORM 外键标签。复杂主键的隐式关联或未指定连接列的多对多关联会提示补全对应的 GORM 标签。
+- 显式传入 `--from-model` 且命中注册项时沿用反射生成器。此路径生成的业务包自定义类型引用仍需复核。
 
 生成后按顺序执行：
 
 ```bash
-myapp make ddl users          # 可选：落盘 database/ddl/create_users_table.sql 供审查
+myapp make ddl users          # 可选，先以 WithDDLModels 注册 DDL 模型
 myapp migrate lint --strict   # 文件、registry、账本三方一致，无 TODO、无 AutoMigrate、自包含
 myapp migrate pending         # 只读预览：本次 up 会执行哪些迁移
 myapp migrate up

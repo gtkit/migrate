@@ -95,7 +95,7 @@ func WithMigrationDir(dir string) Option {
 	}
 }
 
-// WithModelDir 设置 model 生成目录。
+// WithModelDir 设置建表迁移读取模型及生成模型脚手架的目录。
 func WithModelDir(dir string) Option {
 	return func(c *Config) {
 		if dir != "" {

@@ -43,7 +43,7 @@ var CmdMake = &cobra.Command{
 }
 
 func init() {
-	CmdMake.PersistentFlags().String("model-dir", "", "Override model output directory")
+	CmdMake.PersistentFlags().String("model-dir", "", "Directory for model source and generated models")
 	CmdMake.PersistentFlags().String("repository-dir", "", "Override repository output directory")
 	CmdMake.PersistentFlags().String("migration-dir", "", "Override migration output directory")
 	CmdMake.PersistentFlags().String("ddl-dir", "", "Override DDL output directory")

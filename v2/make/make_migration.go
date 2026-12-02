@@ -14,7 +14,7 @@ import (
 	"github.com/spf13/pflag"
 )
 
-// CmdMakeMigration 生成迁移文件（make migration），create 动作同时生成 model 脚手架.
+// CmdMakeMigration 生成迁移文件。建表时复用已有模型，模型缺失时生成脚手架。
 var CmdMakeMigration = &cobra.Command{
 	Use:   "migration",
 	Short: "Create a migration file, example: make migration add_users_table",
@@ -29,7 +29,7 @@ func init() {
 	CmdMakeMigration.Flags().Bool("not-null", false, "With --type: add NOT NULL to the column definition")
 	CmdMakeMigration.Flags().String("default", "", "With --type: DEFAULT expression, e.g. \"''\" or 0")
 	CmdMakeMigration.Flags().String("comment", "", "With --type: column COMMENT")
-	CmdMakeMigration.Flags().Bool("from-model", false, "For `create_*` migrations: build the snapshot struct from the registered DDL model with the same table name (skips model/repository scaffolding)")
+	CmdMakeMigration.Flags().Bool("from-model", false, "For `create_*` migrations: require an existing model for this table and skip scaffolding")
 	CmdMakeMigration.Flags().Bool("unique", false, "For `add_index_*` migrations: create a UNIQUE index")
 	CmdMakeMigration.Flags().String("table", "", "Table name for ambiguous column or index migration names containing `_to_`/`_from_`/`_of_` more than once")
 	CmdMakeMigration.Flags().String("index-name", "", "For `add_index_*`/`drop_index_*` migrations: index name (default idx_<table>_<columns>)")
@@ -53,22 +53,27 @@ func runMakeMigration(cmd *cobra.Command, args []string) error {
 	timeStr := time.Now().UTC().Format("2006_01_02_150405")
 	fileName := timeStr + "_" + args[0]
 	extra := map[string]string{"{{FileName}}": fileName}
+	var scaffold bool
 
 	// 所有校验与源码生成先于任何落盘，失败不留孤儿文件.
 	switch action {
 	case "create":
 		// 自包含的表结构快照（不引用业务 model），需要一个唯一的快照 struct 名。
-		extra["{{SnapshotStruct}}"] = stringx.Singular(stringx.ToCamel(tableName)) + "V" + strings.ReplaceAll(timeStr, "_", "")
-		snapshot := defaultSnapshot()
-		if fromModel {
-			if snapshot, err = snapshotFromModel(cfg.DB, cfg.DDLModels, tableName); err != nil {
+		snapshotName := stringx.Singular(stringx.ToCamel(tableName)) + "V" + strings.ReplaceAll(timeStr, "_", "")
+		snapshot, found, err := createSnapshot(cfg, tableName, snapshotName, fromModel)
+		if err != nil {
+			return err
+		}
+		scaffold = !found
+		if scaffold {
+			if cfg.ProjectName, err = resolveProjectName(cfg); err != nil {
 				return err
 			}
-		} else if cfg.ProjectName, err = resolveProjectName(cfg); err != nil {
-			return err // 脚手架的 import 前缀需要项目名
 		}
+		extra["{{SnapshotStruct}}"] = snapshotName
 		extra["{{SnapshotImports}}"] = snapshot.imports
 		extra["{{SnapshotFields}}"] = snapshot.fields
+		extra["{{SnapshotTypes}}"] = snapshot.declarations
 	case "rename":
 		if err := rejectFlags(cmd.Flags(), "rename_*", "after", "type", "not-null", "default", "comment",
 			"from-model", "unique", "table", "index-name", "columns"); err != nil {
@@ -122,7 +127,7 @@ func runMakeMigration(cmd *cobra.Command, args []string) error {
 
 	model := newModel(cfg, tableName, columnName)
 	model.TableName = tableName
-	if action == "create" && !fromModel {
+	if scaffold {
 		if err := generateModelScaffold(cfg, model); err != nil {
 			return err
 		}

@@ -13,6 +13,7 @@ import (
 	"github.com/gtkit/migrate/v2/internal/regularfile"
 	"github.com/spf13/cobra"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 // Config 控制 make 系列命令的生成目录和 DDL 上下文。
@@ -38,6 +39,14 @@ func defaultConfig() Config {
 		MigrationDir:  "database/migrations",
 		DDLDir:        "database/ddl",
 	}
+}
+
+// modelNamingStrategy 让源码查找与已编译模型使用同一表名规则。
+func modelNamingStrategy(db *gorm.DB) schema.Namer {
+	if db != nil && db.Config != nil && db.NamingStrategy != nil {
+		return db.NamingStrategy
+	}
+	return schema.NamingStrategy{}
 }
 
 // SetConfig 设置 make 命令配置。
